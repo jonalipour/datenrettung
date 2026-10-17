@@ -1,0 +1,3 @@
+// Ressourcen für MinGW-Builds (MSVC bindet app.manifest direkt ein)
+#include <winuser.h>
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"

@@ -1,0 +1,769 @@
+#include "rescue_job.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+using rescue::i64;
+using rescue::PassResult;
+using rescue::RangeMap;
+using rescue::ReadStatus;
+using namespace winio;
+
+namespace job {
+
+std::atomic<bool> g_paused(false);
+std::atomic<bool> g_cancel(false);
+
+// ================================================================ Protokoll
+
+namespace {
+
+std::mutex g_logMutex;
+HANDLE g_logFile = INVALID_HANDLE_VALUE;
+std::function<void(const std::wstring&)> g_logUi;
+
+std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring TimeStamp(bool withDate) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[48];
+    if (withDate)
+        swprintf(buf, 48, L"%02d.%02d.%04d %02d:%02d:%02d", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute, st.wSecond);
+    else
+        swprintf(buf, 48, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+void OpenLogFile(const std::wstring& path) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logFile = CreateFileW(ToLongPath(path).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g_logFile != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(g_logFile, &size) && size.QuadPart == 0) {
+            DWORD n;
+            WriteFile(g_logFile, "\xEF\xBB\xBF", 3, &n, nullptr);  // UTF-8 BOM für Notepad
+        }
+    }
+}
+
+void CloseLogFile() {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_logFile != INVALID_HANDLE_VALUE) CloseHandle(g_logFile);
+    g_logFile = INVALID_HANDLE_VALUE;
+}
+
+bool WriteTextFile(const std::wstring& path, const std::string& content, DWORD attributes) {
+    std::wstring p = ToLongPath(path);
+    DWORD old = GetFileAttributesW(p.c_str());
+    if (old != INVALID_FILE_ATTRIBUTES && (old & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, attributes, nullptr);
+    if (h == INVALID_HANDLE_VALUE && old != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, attributes, nullptr);
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0;
+    bool ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &n, nullptr) && n == content.size();
+    ok = FlushFileBuffers(h) && ok;
+    CloseHandle(h);
+    return ok;
+}
+
+bool ReadTextFile(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(ToLongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(h, &size) && size.QuadPart < (64 << 20);
+    if (ok) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD n = 0;
+        ok = out.empty() || (ReadFile(h, &out[0], static_cast<DWORD>(out.size()), &n, nullptr) && n == out.size());
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+bool FileExists(const std::wstring& p) {
+    return GetFileAttributesW(ToLongPath(p).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool CreateDirs(const std::wstring& dir) {
+    std::wstring p = ToLongPath(dir);
+    DWORD a = GetFileAttributesW(p.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES) return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::wstring parent = ParentPath(dir);
+    if (!parent.empty() && parent != dir) CreateDirs(parent);
+    return CreateDirectoryW(p.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+std::wstring Lower(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+    return s;
+}
+
+std::wstring NormalizedFull(const std::wstring& p) {
+    std::wstring s = ToLongPath(p);
+    while (s.size() > 7 && s.back() == L'\\') s.pop_back();
+    return Lower(s);
+}
+
+bool EndsWithI(const std::wstring& s, const std::wstring& suffix) {
+    return s.size() >= suffix.size() && Lower(s.substr(s.size() - suffix.size())) == Lower(suffix);
+}
+
+const wchar_t* kMapSuffix = L".rettung-map";
+
+}  // namespace
+
+void Log(const std::wstring& line) {
+    std::wstring full = TimeStamp(false) + line;
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_logFile != INVALID_HANDLE_VALUE) {
+        std::string u = ToUtf8(full + L"\r\n");
+        DWORD n;
+        WriteFile(g_logFile, u.data(), static_cast<DWORD>(u.size()), &n, nullptr);
+    }
+    if (g_logUi) g_logUi(full);
+}
+
+// ================================================================ Prüfung
+
+static bool IsDirectory(const std::wstring& p) {
+    DWORD a = GetFileAttributesW(ToLongPath(p).c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring Validate(const JobConfig& cfg, std::wstring& warning) {
+    warning.clear();
+    if (cfg.src.empty() || cfg.dst.empty()) return L"Bitte Quelle und Ziel angeben.";
+    if (IsDevicePath(cfg.dst)) return L"Das Ziel muss ein Ordner oder eine Datei sein, kein Laufwerk.";
+    std::wstring s = NormalizedFull(cfg.src), d = NormalizedFull(cfg.dst);
+    if (s == d) return L"Quelle und Ziel dürfen nicht identisch sein.";
+    if (!IsDevicePath(cfg.src) && d.rfind(s + L"\\", 0) == 0)
+        return L"Das Ziel liegt innerhalb der Quelle. Bitte ein Ziel auf einem anderen, intakten Laufwerk wählen.";
+    if (!IsDevicePath(cfg.src)) {
+        std::wstring vs = VolumeOf(cfg.src), vd = VolumeOf(cfg.dst);
+        if (!vs.empty() && vs == vd)
+            warning = L"Quelle und Ziel liegen auf demselben Laufwerk (" + vs +
+                      L").\nAuf eine defekte Platte zu schreiben kann weitere Daten zerstören!";
+    }
+    return L"";
+}
+
+// ================================================================ Ablauf
+
+namespace {
+
+struct FileTask {
+    std::wstring src, dst, rel;
+    DirEntry info;
+    bool isDevice = false;
+};
+
+enum class Outcome { Complete, Damaged, Skipped, Failed, Stopped, Fatal };
+
+class Runner {
+public:
+    Runner(const JobConfig& cfg, const JobCallbacks& cb) : cfg_(cfg), cb_(cb) {
+        rc_.minSkip = std::max<i64>(4, cfg.skipKB) * 1024;
+        rc_.maxSkip = std::max<i64>(rc_.minSkip, i64(256) << 20);
+        startTick_ = GetTickCount64();
+        speedTick_ = startTick_;
+    }
+
+    void run();
+
+private:
+    struct Pending {
+        FileTask task;
+        RangeMap map;
+    };
+
+    Outcome processFile(FileTask& t, RangeMap& map, int phase);
+    void walkTree(const std::wstring& srcRoot, const std::wstring& dstRoot);
+    void handle(const FileTask& t, Outcome o, RangeMap& map, int phase);
+    bool checkpoint();
+    bool waitForDevice(const std::wstring& what);
+    bool sourceAlive();
+    void ui(bool force);
+    void setStatus(const std::wstring& s) { status_ = s; ui(true); }
+    bool stopped() const { return g_cancel || fatal_; }
+    void writeReport();
+    bool saveMap(const std::wstring& path, const RangeMap& map, i64 size);
+
+    JobConfig cfg_;
+    JobCallbacks cb_;
+    rescue::Config rc_;
+    std::wstring srcRoot_, dstRoot_;
+
+    JobStats st_;
+    std::wstring status_;
+    ULONGLONG startTick_ = 0, lastUi_ = 0, speedTick_ = 0;
+    i64 speedBase_ = 0;
+    bool fatal_ = false;
+    bool sawSkippedReparse_ = false;
+    int skippedLogged_ = 0;
+
+    std::vector<Pending> pending_;                              // nach Phase 1 beschädigt
+    std::vector<FileTask> failedOpen_;                          // ließen sich nicht öffnen
+    std::vector<std::pair<std::wstring, i64>> damagedFinal_;    // rel, fehlende Bytes
+    std::vector<std::pair<std::wstring, std::wstring>> failedFinal_;
+    std::vector<std::pair<std::wstring, std::wstring>> failedDirs_;
+};
+
+void Runner::ui(bool force) {
+    ULONGLONG now = GetTickCount64();
+    if (!force && now - lastUi_ < 250) return;
+    lastUi_ = now;
+    if (now - speedTick_ >= 1000) {
+        st_.speedMBs = (st_.savedBytes - speedBase_) / (1024.0 * 1024.0) / ((now - speedTick_) / 1000.0);
+        speedBase_ = st_.savedBytes;
+        speedTick_ = now;
+    }
+    st_.elapsedSec = (now - startTick_) / 1000;
+    st_.status = status_;
+    if (cb_.stats) cb_.stats(st_);
+}
+
+bool Runner::checkpoint() {
+    if (g_paused && !g_cancel) {
+        std::wstring old = status_;
+        setStatus(L"[PAUSIERT] " + old);
+        while (g_paused && !g_cancel) Sleep(100);
+        setStatus(old);
+    }
+    ui(false);
+    return !stopped();
+}
+
+bool Runner::sourceAlive() {
+    if (IsDevicePath(srcRoot_)) {
+        WinReader r(srcRoot_, true, cfg_.timeoutMs, 65536);
+        return r.open();
+    }
+    DirEntry e;
+    DWORD err;
+    return GetEntryInfo(srcRoot_, e, err);
+}
+
+bool Runner::waitForDevice(const std::wstring& what) {
+    Log(L"[!!!] Das Quell-Laufwerk antwortet nicht mehr (" + what + L").");
+    Log(L"      Automatisch pausiert. Bitte Kabel/Strom prüfen, ggf. neu anstecken, dann 'Weiter' klicken.");
+    g_paused = true;
+    if (cb_.autoPaused) cb_.autoPaused(L"Quell-Laufwerk antwortet nicht – Verbindung prüfen, dann 'Weiter' klicken.");
+    std::wstring old = status_;
+    setStatus(L"[PAUSIERT – Laufwerk weg] " + old);
+    while (g_paused && !g_cancel) Sleep(200);
+    if (g_cancel) return false;
+    Log(L"Fortsetzung – versuche erneut ...");
+    setStatus(old);
+    return true;
+}
+
+bool Runner::saveMap(const std::wstring& path, const RangeMap& map, i64 size) {
+    bool ok = WriteTextFile(path, map.serialize(size), FILE_ATTRIBUTE_HIDDEN);
+    if (!ok) Log(L"[WARNUNG] Fortschrittskarte konnte nicht gespeichert werden: " + path);
+    return ok;
+}
+
+// Rettet eine einzelne Datei (oder ein ganzes Laufwerk als Image).
+// phase 1: schnelles Kopieren, phase 2: defekte Stellen nacharbeiten.
+Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
+    const std::wstring mapPath = t.dst + kMapSuffix;
+    const std::wstring shown = t.rel.empty() ? FileNameOf(t.src) : t.rel;
+
+    while (true) {  // Wiederholung, falls das Laufwerk zwischendurch weg war
+        if (stopped()) return Outcome::Stopped;
+
+        std::unique_ptr<WinReader> reader;
+        if (t.isDevice) {
+            reader.reset(new WinReader(t.src, true, cfg_.timeoutMs, rc_.blockSize));
+            if (!reader->open()) {
+                DWORD err = reader->lastError();
+                if (err == ERROR_ACCESS_DENIED) {
+                    Log(L"[FEHLER] Kein Zugriff auf " + t.src + L" – Programm bitte als Administrator starten.");
+                    fatal_ = true;
+                    return Outcome::Fatal;
+                }
+                if (!waitForDevice(ErrorText(err))) return Outcome::Stopped;
+                continue;
+            }
+            t.info.size = reader->deviceSize();
+        }
+        const i64 size = t.info.size;
+
+        bool keepExisting = false;
+        if (phase == 1) {
+            map.clear();
+            if (FileExists(mapPath)) {
+                std::string txt;
+                i64 mapSize = -1;
+                if (ReadTextFile(mapPath, txt) && RangeMap::parse(txt, mapSize, map) && mapSize == size) {
+                    keepExisting = true;
+                    Log(L"Setze frühere Rettung fort: " + shown + L" (noch " + FormatBytes(map.totalBytes()) + L" offen)");
+                } else {
+                    map.clear();
+                    map.add(0, size);  // Karte unbrauchbar -> komplett neu
+                }
+            } else {
+                DirEntry existing;
+                DWORD e;
+                if (GetEntryInfo(t.dst, existing, e) && !existing.isDir() && existing.size == size) {
+                    if (skippedLogged_++ < 20) Log(L"[VORHANDEN] " + shown + L" ist bereits vollständig im Ziel.");
+                    else if (skippedLogged_ == 21) Log(L"[VORHANDEN] ... (weitere vorhandene Dateien werden still übersprungen)");
+                    return Outcome::Skipped;
+                }
+                map.add(0, size);
+            }
+        } else {
+            keepExisting = true;
+        }
+
+        if (!t.isDevice) {
+            reader.reset(new WinReader(t.src, false, cfg_.timeoutMs, rc_.blockSize));
+            if (size > 0 && !reader->open()) {
+                DWORD err = reader->lastError();
+                if (IsDeviceLostError(err) && !sourceAlive()) {
+                    if (!waitForDevice(ErrorText(err))) return Outcome::Stopped;
+                    continue;
+                }
+                Log(L"[NICHT LESBAR] " + shown + L" – " +
+                    (err == ERROR_OPERATION_ABORTED ? std::wstring(L"Laufwerk hing beim Öffnen (Verwaltungsdaten defekt)")
+                                                    : ErrorText(err)));
+                if (phase == 1) failedOpen_.push_back(t);
+                failedFinal_.emplace_back(shown, ErrorText(err));
+                return Outcome::Failed;
+            }
+        }
+
+        WinWriter w;
+        if (!w.open(t.dst, keepExisting)) {
+            DWORD err = w.lastError();
+            Log(L"[FEHLER] Zieldatei kann nicht angelegt werden: " + t.dst + L" – " + ErrorText(err));
+            if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) {
+                Log(L"[ABBRUCH] Das Ziel-Laufwerk ist voll.");
+                fatal_ = true;
+                return Outcome::Fatal;
+            }
+            failedFinal_.emplace_back(shown, L"Ziel: " + ErrorText(err));
+            return Outcome::Failed;
+        }
+
+        if (size == 0) {
+            if (cfg_.keepTimestamps && !t.isDevice) w.setTimes(&t.info.created, &t.info.accessed, &t.info.written);
+            w.close();
+            return Outcome::Complete;
+        }
+
+        // ---- Hooks für den Kern
+        i64 fileDone = size - map.totalBytes();
+        int errorsLogged = 0;
+        ULONGLONG lastMapSave = 0;
+        bool mapDirty = false;
+        auto maybeSaveMap = [&](bool force) {
+            if (!mapDirty && !force) return;
+            ULONGLONG now = GetTickCount64();
+            if (force || lastMapSave == 0 || now - lastMapSave > 30000) {
+                saveMap(mapPath, map, size);
+                lastMapSave = now;
+                mapDirty = false;
+            }
+        };
+        rescue::Hooks hooks;
+        hooks.checkpoint = [&] { return checkpoint(); };
+        hooks.progress = [&](i64 n, i64) {
+            st_.savedBytes += n;
+            fileDone += n;
+            if (phase == 2) st_.missingBytes -= n;
+            st_.filePermille = static_cast<int>(fileDone * 1000 / size);
+            if (t.isDevice && GetTickCount64() - lastMapSave > 60000) mapDirty = true;  // Image regelmäßig sichern
+            maybeSaveMap(false);
+        };
+        hooks.error = [&](ReadStatus s, i64 off, i64 len) {
+            mapDirty = true;
+            maybeSaveMap(false);
+            if (errorsLogged < 8) {
+                std::wstring what = (s == ReadStatus::Timeout) ? L"ZEITÜBERSCHREITUNG" : L"LESEFEHLER";
+                Log(L"   -> " + what + L" bei " + FormatBytes(off) + L" (" + std::to_wstring(off) + L"), " +
+                    FormatBytes(len) + (s == ReadStatus::Timeout ? L"" : L" – " + ErrorText(reader->lastError())));
+            } else if (errorsLogged == 8) {
+                Log(L"   -> weitere Fehler in dieser Datei werden nicht einzeln protokolliert ...");
+            }
+            ++errorsLogged;
+        };
+
+        st_.filePermille = static_cast<int>(fileDone * 1000 / size);
+        if (phase == 1) {
+            status_ = L"Phase 1 – Kopieren: " + shown + L" (" + FormatBytes(size) + L")";
+            if (!keepExisting && size >= (i64(100) << 20)) Log(L"Kopiere " + shown + L" (" + FormatBytes(size) + L")");
+        } else {
+            status_ = L"Phase 2 – Nacharbeiten: " + shown + L" (" + FormatBytes(map.totalBytes()) + L" offen)";
+            Log(L"Nacharbeit: " + shown + L" – " + FormatBytes(map.totalBytes()) + L" in " + std::to_wstring(map.count()) +
+                L" Fehlerbereich(en)");
+        }
+        ui(true);
+
+        PassResult res;
+        if (phase == 1) {
+            res = rescue::copyPass(*reader, w, map, rc_, hooks);
+        } else {
+            res = rescue::trimPass(*reader, w, map, rc_, hooks);
+            for (int i = 0; i <= cfg_.retries && res == PassResult::Done && !map.empty(); ++i) {
+                if (i > 0) Log(L"   Wiederholung " + std::to_wstring(i) + L": " + FormatBytes(map.totalBytes()) + L" offen");
+                res = rescue::scrapePass(*reader, w, map, rc_, hooks);
+            }
+        }
+
+        if (res == PassResult::DeviceLost) {
+            saveMap(mapPath, map, size);
+            w.close();
+            reader.reset();
+            if (sourceAlive()) {
+                // Laufwerk ist noch da, aber der Treiber hängt -> kurz Luft lassen und weiter
+                Log(L"   -> Laufwerk hängt, warte 5 Sekunden ...");
+                Sleep(5000);
+            } else if (!waitForDevice(L"beim Lesen von " + shown)) {
+                return Outcome::Stopped;
+            }
+            continue;  // erneut versuchen (Phase 1 lädt die gespeicherte Karte)
+        }
+        if (res == PassResult::WriteFailed) {
+            DWORD err = w.lastError();
+            Log(L"[ABBRUCH] Schreiben ins Ziel fehlgeschlagen: " + ErrorText(err));
+            saveMap(mapPath, map, size);
+            fatal_ = true;
+            return Outcome::Fatal;
+        }
+        if (res == PassResult::Stopped) {
+            if (!map.empty()) saveMap(mapPath, map, size);
+            return Outcome::Stopped;
+        }
+
+        // Fertig mit dieser Phase
+        w.setSize(size);
+        if (cfg_.keepTimestamps && !t.isDevice) w.setTimes(&t.info.created, &t.info.accessed, &t.info.written);
+        w.close();
+        if (map.empty()) {
+            DeleteFileW(ToLongPath(mapPath).c_str());
+            if (!t.isDevice) {
+                DWORD keep = t.info.attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                                                  FILE_ATTRIBUTE_ARCHIVE);
+                if (keep) SetFileAttributesW(ToLongPath(t.dst).c_str(), keep);
+            }
+            return Outcome::Complete;
+        }
+        saveMap(mapPath, map, size);
+        return Outcome::Damaged;
+    }
+}
+
+void Runner::handle(const FileTask& t, Outcome o, RangeMap& map, int phase) {
+    const std::wstring shown = t.rel.empty() ? FileNameOf(t.src) : t.rel;
+    switch (o) {
+    case Outcome::Complete:
+        ++st_.okFiles;
+        if (phase == 2) {
+            --st_.damagedFiles;
+            Log(L"[REPARIERT] " + shown + L" ist jetzt vollständig gerettet.");
+        } else if (t.info.size >= (i64(100) << 20) || t.isDevice) {
+            Log(L"[100% OK] " + shown);
+        }
+        break;
+    case Outcome::Skipped:
+        ++st_.okFiles;
+        break;
+    case Outcome::Damaged:
+        if (phase == 1) {
+            ++st_.damagedFiles;
+            st_.missingBytes += map.totalBytes();
+            Log(L"[BESCHÄDIGT] " + shown + L" – " + FormatBytes(map.totalBytes()) + L" vorerst unlesbar" +
+                (cfg_.fineStep ? L" (wird in Phase 2 nachgearbeitet)" : L""));
+            if (cfg_.fineStep) pending_.push_back(Pending{t, map});
+            else damagedFinal_.emplace_back(shown, map.totalBytes());
+        } else {
+            Log(L"[TEIL-GERETTET] " + shown + L" – " + FormatBytes(map.totalBytes()) + L" endgültig unlesbar (mit Nullen gefüllt)");
+            damagedFinal_.emplace_back(shown, map.totalBytes());
+        }
+        break;
+    case Outcome::Failed:
+        if (phase == 1) ++st_.failedFiles;
+        break;
+    case Outcome::Stopped:
+    case Outcome::Fatal:
+        break;
+    }
+    ui(false);
+}
+
+void Runner::walkTree(const std::wstring& srcRoot, const std::wstring& dstRoot) {
+    struct Dir {
+        std::wstring src, dst, rel;
+    };
+    std::vector<Dir> stack;
+    stack.push_back({srcRoot, dstRoot, L""});
+
+    while (!stack.empty() && !stopped()) {
+        Dir d = stack.back();
+        stack.pop_back();
+        if (!checkpoint()) break;
+        status_ = L"Phase 1 – Lese Ordner: " + (d.rel.empty() ? d.src : d.rel);
+        ui(false);
+
+        std::vector<DirEntry> entries;
+        DWORD err = 0;
+        bool ok = ListDirectory(d.src, entries, err);
+        if (!ok) {
+            if (IsDeviceLostError(err) && !sourceAlive()) {
+                if (!waitForDevice(ErrorText(err))) break;
+                stack.push_back(d);  // nochmal versuchen
+                continue;
+            }
+            std::wstring name = d.rel.empty() ? d.src : d.rel;
+            std::wstring why = (err == ERROR_OPERATION_ABORTED) ? L"Laufwerk hing (Verzeichnis defekt)" : ErrorText(err);
+            Log(std::wstring(entries.empty() ? L"[ORDNER UNLESBAR] " : L"[ORDNER TEILWEISE LESBAR] ") + name + L" – " + why);
+            failedDirs_.emplace_back(name, why);
+        }
+        if (!CreateDirs(d.dst)) {
+            DWORD e = GetLastError();
+            std::wstring name = d.rel.empty() ? d.src : d.rel;
+            if (e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL || !IsDirectory(dstRoot_)) {
+                Log(L"[ABBRUCH] Zielordner kann nicht angelegt werden: " + d.dst + L" – " + ErrorText(e));
+                fatal_ = true;
+                break;
+            }
+            Log(L"[FEHLER] Zielordner kann nicht angelegt werden, Ordner wird übersprungen: " + name + L" – " + ErrorText(e));
+            failedDirs_.emplace_back(name, L"Ziel: " + ErrorText(e));
+            continue;
+        }
+
+        std::vector<Dir> subdirs;
+        for (auto& e : entries) {
+            if (stopped()) break;
+            std::wstring rel = d.rel.empty() ? e.name : d.rel + L"\\" + e.name;
+            if (e.isDir()) {
+                if (e.isReparse()) {
+                    if (!sawSkippedReparse_) Log(L"Hinweis: Verknüpfungen/Junctions (z.B. 'Eigene Dateien') werden übersprungen.");
+                    sawSkippedReparse_ = true;
+                    continue;
+                }
+                if (d.rel.empty() && Lower(e.name) == L"system volume information") continue;
+                subdirs.push_back({JoinPath(d.src, e.name), JoinPath(d.dst, e.name), rel});
+                continue;
+            }
+            if (EndsWithI(e.name, kMapSuffix)) continue;
+            FileTask t;
+            t.src = JoinPath(d.src, e.name);
+            t.dst = JoinPath(d.dst, e.name);
+            t.rel = rel;
+            t.info = e;
+            RangeMap map;
+            Outcome o = processFile(t, map, 1);
+            handle(t, o, map, 1);
+        }
+        // in umgekehrter Reihenfolge auf den Stapel -> alphabetische Abarbeitung
+        for (auto it = subdirs.rbegin(); it != subdirs.rend(); ++it) stack.push_back(*it);
+    }
+}
+
+void Runner::writeReport() {
+    std::wstring r;
+    r += L"RETTUNGSBERICHT – " + TimeStamp(true) + L"\r\n";
+    r += L"================================================================\r\n";
+    r += L"Quelle: " + cfg_.src + L"\r\nZiel:   " + cfg_.dst + L"\r\n\r\n";
+    r += L"Vollständig gerettet:   " + std::to_wstring(st_.okFiles) + L" Datei(en)\r\n";
+    r += L"Teilweise gerettet:     " + std::to_wstring(damagedFinal_.size()) + L" Datei(en)\r\n";
+    r += L"Nicht lesbar:           " + std::to_wstring(failedFinal_.size()) + L" Datei(en)\r\n";
+    r += L"Unlesbare Ordner:       " + std::to_wstring(failedDirs_.size()) + L"\r\n";
+    r += L"In diesem Lauf gelesen: " + FormatBytes(st_.savedBytes) + L"\r\n";
+    if (g_cancel) r += L"\r\n!! Die Rettung wurde abgebrochen. Erneut starten setzt sie fort.\r\n";
+    if (fatal_) r += L"\r\n!! Die Rettung wurde wegen eines Fehlers abgebrochen (siehe Protokoll).\r\n";
+
+    if (!damagedFinal_.empty()) {
+        r += L"\r\nTEILWEISE GERETTETE DATEIEN (unlesbare Stellen sind mit Nullen gefüllt):\r\n";
+        for (auto& d : damagedFinal_) r += L"  " + d.first + L"   [fehlt: " + FormatBytes(d.second) + L"]\r\n";
+        r += L"  -> Bilder/Videos/Dokumente lassen sich oft trotzdem öffnen oder mit Reparaturprogrammen retten.\r\n";
+        r += L"  -> Ein erneuter Start versucht nur noch die fehlenden Stellen (Datei *.rettung-map daneben).\r\n";
+    }
+    if (!failedFinal_.empty()) {
+        r += L"\r\nNICHT LESBARE DATEIEN:\r\n";
+        for (auto& f : failedFinal_) r += L"  " + f.first + L"   (" + f.second + L")\r\n";
+    }
+    if (!failedDirs_.empty()) {
+        r += L"\r\nNICHT (VOLLSTÄNDIG) LESBARE ORDNER:\r\n";
+        for (auto& f : failedDirs_) r += L"  " + f.first + L"   (" + f.second + L")\r\n";
+        r += L"  -> Tipp: Ganze Festplatte als Image sichern ('Laufwerk...') und das Image mit\r\n"
+             L"     einem Programm wie TestDisk/PhotoRec oder R-Studio auswerten.\r\n";
+    }
+    std::wstring path = JoinPath(dstRoot_, L"Rettungsbericht.txt");
+    if (WriteTextFile(path, "\xEF\xBB\xBF" + ToUtf8(r), FILE_ATTRIBUTE_NORMAL)) Log(L"Bericht gespeichert: " + path);
+}
+
+void Runner::run() {
+    srcRoot_ = cfg_.src;
+    bool isDevice = IsDevicePath(cfg_.src);
+    bool srcIsDir = false;
+    if (!isDevice) {
+        while (srcRoot_.size() > 3 && (srcRoot_.back() == L'\\' || srcRoot_.back() == L'/')) srcRoot_.pop_back();
+        if (srcRoot_.size() == 2 && srcRoot_[1] == L':') srcRoot_ += L"\\";  // "E:" -> "E:\"
+        srcIsDir = IsDirectory(srcRoot_);
+    }
+
+    // Ziel bestimmen
+    std::wstring dstFile;
+    if (isDevice || !srcIsDir) {
+        bool dstIsDir = IsDirectory(cfg_.dst);
+        std::wstring ext = FileNameOf(cfg_.dst);
+        bool looksLikeFile = !dstIsDir && ext.find(L'.') != std::wstring::npos;
+        if (looksLikeFile) {
+            dstFile = cfg_.dst;
+            dstRoot_ = ParentPath(cfg_.dst);
+        } else {
+            dstRoot_ = cfg_.dst;
+            std::wstring name;
+            if (isDevice) {
+                std::wstring dev = cfg_.src.substr(4);  // hinter "\\.\"
+                if (dev.size() == 2 && dev[1] == L':') name = std::wstring(L"Partition_") + dev[0] + L".img";
+                else name = dev + L".img";
+            } else {
+                name = FileNameOf(srcRoot_);
+            }
+            dstFile = JoinPath(dstRoot_, name);
+        }
+    } else {
+        dstRoot_ = cfg_.dst;
+    }
+    if (!CreateDirs(dstRoot_)) {
+        if (cb_.log) cb_.log(L"[FEHLER] Zielordner kann nicht angelegt werden: " + dstRoot_ + L" – " + ErrorText(GetLastError()));
+        status_ = L"Zielordner kann nicht angelegt werden.";
+        ui(true);
+        return;
+    }
+    OpenLogFile(JoinPath(dstRoot_, L"rettungs_protokoll.txt"));
+
+    Log(L"================================================================");
+    Log(L"Datenrettung gestartet: " + cfg_.src + L"  ->  " + cfg_.dst);
+    Log(L"Timeout " + std::to_wstring(cfg_.timeoutMs) + L" ms | Sprung " + std::to_wstring(cfg_.skipKB) +
+        L" KB | Nacharbeit " + (cfg_.fineStep ? L"AN" : L"AUS") + L" | Wiederholungen " + std::to_wstring(cfg_.retries));
+    if (!EnableBackupPrivilege())
+        Log(L"Hinweis: Ohne Administratorrechte können geschützte Ordner (z.B. andere Benutzerprofile) evtl. nicht gelesen werden.");
+
+    if (isDevice) {
+        Log(L"Modus: ganzes Laufwerk als Image -> " + dstFile);
+        FileTask t;
+        t.src = cfg_.src;
+        t.dst = dstFile;
+        t.isDevice = true;
+        RangeMap map;
+        Outcome o = processFile(t, map, 1);
+        handle(t, o, map, 1);
+    } else if (srcIsDir) {
+        Log(L"Modus: Ordner/Laufwerk dateiweise retten");
+        walkTree(srcRoot_, dstRoot_);
+    } else {
+        DirEntry info;
+        DWORD err = 0;
+        if (!GetEntryInfo(srcRoot_, info, err)) {
+            Log(L"[FEHLER] Quelle nicht gefunden oder Laufwerk antwortet nicht: " + cfg_.src + L" – " + ErrorText(err));
+            fatal_ = true;
+        } else {
+            FileTask t;
+            t.src = srcRoot_;
+            t.dst = dstFile;
+            t.info = info;
+            RangeMap map;
+            Outcome o = processFile(t, map, 1);
+            handle(t, o, map, 1);
+        }
+    }
+
+    // ---- Phase 2: defekte Stellen nacharbeiten
+    if (!stopped() && (!pending_.empty() || !failedOpen_.empty())) {
+        Log(L"----------------------------------------------------------------");
+        Log(L"Phase 1 fertig. Phase 2: " + std::to_wstring(pending_.size()) + L" beschädigte Datei(en) nacharbeiten" +
+            (failedOpen_.empty() ? L"" : L", " + std::to_wstring(failedOpen_.size()) + L" unlesbare erneut versuchen"));
+        if (!failedOpen_.empty()) {
+            std::vector<FileTask> retry;
+            retry.swap(failedOpen_);
+            for (auto& t : retry) {
+                if (stopped()) break;
+                const std::wstring shown = t.rel.empty() ? FileNameOf(t.src) : t.rel;
+                // aus der Fehlerliste nehmen; schlägt es wieder fehl, wird neu eingetragen
+                failedFinal_.erase(std::remove_if(failedFinal_.begin(), failedFinal_.end(),
+                                                  [&](const std::pair<std::wstring, std::wstring>& f) { return f.first == shown; }),
+                                   failedFinal_.end());
+                RangeMap map;
+                Outcome o = processFile(t, map, 1);
+                if (o == Outcome::Stopped || o == Outcome::Fatal) break;
+                if (o == Outcome::Failed) continue;  // bleibt gezählt und gelistet
+                --st_.failedFiles;
+                Log(L"[ZWEITER VERSUCH OK] " + shown);
+                handle(t, o, map, 1);
+            }
+            failedOpen_.clear();
+        }
+        for (size_t i = 0; i < pending_.size() && !stopped(); ++i) {
+            Outcome o = processFile(pending_[i].task, pending_[i].map, 2);
+            if (o == Outcome::Stopped || o == Outcome::Fatal) break;
+            handle(pending_[i].task, o, pending_[i].map, 2);
+        }
+    }
+    if (stopped()) {
+        // Was nicht mehr nachgearbeitet wurde, steht trotzdem im Bericht
+        for (auto& p : pending_) {
+            const std::wstring shown = p.task.rel.empty() ? FileNameOf(p.task.src) : p.task.rel;
+            bool listed = std::any_of(damagedFinal_.begin(), damagedFinal_.end(),
+                                      [&](const std::pair<std::wstring, i64>& d) { return d.first == shown; });
+            if (!listed && !p.map.empty()) damagedFinal_.emplace_back(shown, p.map.totalBytes());
+        }
+    }
+
+    st_.filePermille = stopped() ? st_.filePermille : 1000;
+    Log(L"================================================================");
+    std::wstring summary = L"Vollständig: " + std::to_wstring(st_.okFiles) + L" | Teilweise: " +
+                           std::to_wstring(damagedFinal_.size()) + L" | Nicht lesbar: " + std::to_wstring(failedFinal_.size()) +
+                           L" | Gelesen: " + FormatBytes(st_.savedBytes);
+    if (g_cancel) {
+        Log(L"Abgebrochen. Ein erneuter Start mit gleichen Pfaden setzt die Rettung fort.");
+        status_ = L"Abgebrochen – erneut starten setzt fort. " + summary;
+    } else if (fatal_) {
+        status_ = L"Wegen eines Fehlers beendet – siehe Protokoll.";
+    } else {
+        Log(L"Fertig!");
+        status_ = L"Fertig! " + summary;
+    }
+    Log(summary);
+    writeReport();
+    ui(true);
+}
+
+}  // namespace
+
+void Run(const JobConfig& cfg, const JobCallbacks& cb) {
+    g_logUi = cb.log;
+    // Standby verhindern, solange gerettet wird
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    g_syncTimeoutMs = std::max<DWORD>(15000, cfg.timeoutMs * 5);
+    g_watchdog.start(GetCurrentThreadId());
+    {
+        Runner r(cfg, cb);
+        r.run();
+    }
+    g_watchdog.stop();
+    SetThreadExecutionState(ES_CONTINUOUS);
+    CloseLogFile();
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logUi = nullptr;
+}
+
+}  // namespace job
