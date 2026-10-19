@@ -41,7 +41,7 @@ constexpr UINT WM_RESTORE_DONE = WM_APP + 43;
 enum : int {
     ID_TREE = 2001, ID_LIST, ID_SEARCH, ID_PREVIEW, ID_PREVIEW_TEXT,
     ID_CHIP_ALL = 2100,  // + Kategorie
-    ID_TOGGLE_DELETED = 2120, ID_TOGGLE_INTACT,
+    ID_TOGGLE_DELETED = 2120, ID_TOGGLE_INTACT, ID_TOGGLE_EXISTING,
     ID_SEL_ALL = 2130, ID_SEL_NONE, ID_PRIORITY, ID_RESTORE, ID_CANCEL_RESTORE,
     ID_TIMER_REFRESH = 1, ID_TIMER_PREVIEW, ID_TIMER_SEARCH,
 };
@@ -54,7 +54,7 @@ const COLORREF cBg = Hex(0xF2F4F7), cHeader = Hex(0x14304D), cHeaderSub = Hex(0x
 
 // ------------------------------------------------------------------ Zustand
 
-enum class FState { Folder, Intact, Pending, Damaged, DelGood, DelPartial, DelOverwritten, Unreadable };
+enum class FState { Folder, Intact, Available, NotRead, Pending, Damaged, DelGood, DelPartial, DelOverwritten, Unreadable };
 
 struct Session {
     std::shared_ptr<job::LiveState> live;
@@ -69,13 +69,15 @@ struct Session {
     std::vector<std::int32_t> subtree;   // Anzahl Dateien je Ordner
     std::unique_ptr<fsr::FileSource> src;
     std::size_t catCount[fsr::CatCount] = {};
+    bool explore = false;               // Explorer-Modus: Daten werden nur bei Bedarf gelesen
+    std::uint64_t prioDoneSeq = 0;
     std::size_t totalFiles = 0;
 };
 
 struct Ui {
     HWND hwnd = nullptr, tree = nullptr, list = nullptr, search = nullptr, preview = nullptr, previewText = nullptr;
     HWND chips[fsr::CatCount + 1] = {};
-    HWND toggleDeleted = nullptr, toggleIntact = nullptr, selAll = nullptr, selNone = nullptr, priority = nullptr,
+    HWND toggleDeleted = nullptr, toggleIntact = nullptr, toggleExisting = nullptr, selAll = nullptr, selNone = nullptr, priority = nullptr,
          restore = nullptr, cancel = nullptr;
     HFONT fNormal = nullptr, fBold = nullptr, fSmall = nullptr, fTitle = nullptr, fCaption = nullptr;
     HBRUSH brCard = nullptr;
@@ -88,7 +90,8 @@ struct Ui {
 
     Session s;
     int category = -1;             // -1 = alle
-    bool showDeleted = true, onlyIntact = false;
+    bool showDeleted = true, showExisting = true, onlyIntact = false;
+    std::uint64_t previewWaitSeq = 0;  // Vorschau wartet auf diese Leseanforderung
     std::wstring searchText;
     std::int32_t scope = -1;       // aktueller Ordner
     std::vector<std::int32_t> view;
@@ -178,6 +181,15 @@ FState StateOf(std::int32_t i, i64* missingOut = nullptr) {
     i64 bad = fsr::BytesInRanges(n, g->s.bad);
     if (missingOut) *missingOut = std::max(miss, bad);
     bool deleted = (n.flags & fsr::NodeDeleted) || UnderDeleted(n.parent);
+    if (g->s.explore) {
+        // Explorer: Daten werden erst beim Ansehen/Kopieren gelesen
+        if (bad > 0) return deleted ? FState::DelPartial : FState::Damaged;
+        if (deleted && (n.flags & fsr::NodeOverwritten)) return FState::DelOverwritten;
+        if (miss > 0) {
+            if (g->s.finished) return FState::NotRead;
+            return deleted ? FState::DelGood : FState::Available;
+        }
+    }
     if (deleted) {
         if (n.flags & fsr::NodeOverwritten) return FState::DelOverwritten;
         if (bad > 0 || (miss > 0 && g->s.finished)) return FState::DelPartial;
@@ -194,6 +206,8 @@ FState StateOf(std::int32_t i, i64* missingOut = nullptr) {
 std::wstring StateText(FState st, i64 missing) {
     switch (st) {
     case FState::Intact: return L"Intakt";
+    case FState::Available: return L"Vorhanden";
+    case FState::NotRead: return L"Nicht gelesen";
     case FState::Pending: return L"Wird gesichert …";
     case FState::Damaged: return missing > 0 ? L"Beschädigt (" + FormatBytes(missing) + L" fehlen)" : L"Beschädigt";
     case FState::DelGood: return L"Gelöscht – gut erhalten";
@@ -208,6 +222,8 @@ COLORREF StateColor(FState st) {
     switch (st) {
     case FState::Intact: return cGreen;
     case FState::DelGood: return cTeal;
+    case FState::Available: return cText;
+    case FState::NotRead: return cCaption;
     case FState::Pending: return cCaption;
     case FState::DelPartial: return cAmber;
     case FState::Damaged:
@@ -256,7 +272,7 @@ Layout Compute(HWND hwnd) {
     l.toolbar = {S(16), S(66), w - S(16), S(98)};
     int top = S(132), bottom = h - S(60);
     int treeW = S(250), prevW = S(300);
-    l.tree = {S(16), S(108), S(16) + treeW, bottom};
+    l.tree = {S(16), S(142), S(16) + treeW, bottom};
     l.crumb = {l.tree.right + S(10), S(108), w - S(16) - prevW - S(10), S(128)};
     l.list = {l.tree.right + S(10), top, w - S(16) - prevW - S(10), bottom};
     l.preview = {w - S(16) - prevW, S(108), w - S(16), bottom};
@@ -409,6 +425,8 @@ bool PullLive() {
         s.complete = s.live->complete;
         s.image = s.live->imagePath;
         s.diskSize = s.live->diskSize;
+        s.explore = s.live->exploreOnly;
+        s.prioDoneSeq = s.live->prioDoneSeq;
         cat = s.live->catalog;
     }
     if (cat && cat != s.cat) {
@@ -527,6 +545,7 @@ bool Matches(std::int32_t i, bool flat) {
     if (n.flags & fsr::NodeDetached) return false;
     if ((n.flags & fsr::NodeDeleted) && !g->showDeleted) return false;
     if (n.isDir()) return !flat;
+    if (!(n.flags & fsr::NodeDeleted) && !g->showExisting && !UnderDeleted(n.parent)) return false;
     if (g->category >= 0 && n.category != g->category) return false;
     if (!g->searchText.empty()) {
         std::wstring name = W(n.name);
@@ -535,7 +554,7 @@ bool Matches(std::int32_t i, bool flat) {
     }
     if (g->onlyIntact) {
         FState st = StateOf(i);
-        if (st != FState::Intact && st != FState::DelGood) return false;
+        if (st != FState::Intact && st != FState::DelGood && st != FState::Available) return false;
     }
     return true;
 }
@@ -659,7 +678,7 @@ void UpdateSelectionUi() {
     SelInfo si = Selection();
     EnableWindow(g->restore, si.files > 0 && !g->restoring);
     EnableWindow(g->priority, si.pending > 0 && !g->s.finished && !g->restoring);
-    ShowWindow(g->priority, g->s.live && !g->s.finished ? SW_SHOW : SW_HIDE);
+    ShowWindow(g->priority, g->s.live && !g->s.finished && !g->s.explore ? SW_SHOW : SW_HIDE);
     Layout l = Compute(g->hwnd);
     InvalidateRect(g->hwnd, &l.bottom, FALSE);
 }
@@ -776,6 +795,8 @@ std::wstring DecodeText(const std::vector<std::uint8_t>& d) {
     return out;
 }
 
+std::uint64_t RequestPriority(const std::vector<std::int32_t>& files);
+
 void LoadPreview() {
     ClearThumb();
     ShowWindow(g->previewText, SW_HIDE);
@@ -808,6 +829,8 @@ void LoadPreview() {
         g->previewNoteColor = StateColor(st);
         switch (st) {
         case FState::Intact: g->previewNote = L"Intakt – alle Daten wurden gelesen."; break;
+        case FState::Available: g->previewNote = L"Vorhandene Datei – wird beim Ansehen oder Kopieren direkt vom Datenträger gelesen."; break;
+        case FState::NotRead: g->previewNote = L"Nicht gelesen – der Explorer wurde beendet, bevor diese Datei angefordert wurde."; break;
         case FState::Pending:
             g->previewNote = L"Noch nicht gesichert. Die Vorschau erscheint, sobald dieser Bereich kopiert ist "
                              L"(„Zuerst sichern“ zieht die Datei vor).";
@@ -827,7 +850,22 @@ void LoadPreview() {
         if (n.flags & fsr::NodeGuessed) g->previewNote += L" (Lage der Daten nur geschätzt.)";
     }
 
-    bool readable = !n.isDir() && st != FState::Pending && st != FState::Unreadable && g->s.src;
+    i64 missNow = n.isDir() ? 0 : fsr::BytesInRanges(n, g->s.missing);
+    bool loaded = missNow == 0 || missNow == fsr::BytesInRanges(n, g->s.bad);  // Rest ist nachweislich unlesbar
+    bool readable = !n.isDir() && st != FState::Unreadable && g->s.src && (g->s.explore ? loaded : st != FState::Pending);
+    g->previewWaitSeq = 0;
+    if (g->s.explore && !loaded && !g->s.finished && !n.isDir() && st != FState::Unreadable && st != FState::DelOverwritten) {
+        // Explorer: Datei für die Vorschau gezielt vom Datenträger holen
+        std::string nm = n.name;
+        std::transform(nm.begin(), nm.end(), nm.begin(), ::tolower);
+        bool textLike = false;
+        for (const char* e : {".txt", ".csv", ".md", ".xml", ".json", ".html", ".htm", ".log", ".ini", ".vcf", ".ics", ".eml"})
+            if (nm.size() >= std::strlen(e) && nm.compare(nm.size() - std::strlen(e), std::strlen(e), e) == 0) textLike = true;
+        if ((n.category == fsr::CatImage && n.size < (i64(60) << 20)) || (textLike && n.size < (i64(16) << 20))) {
+            g->previewWaitSeq = RequestPriority({i});
+            g->previewNote += L" Wird für die Vorschau vom Datenträger gelesen …";
+        }
+    }
     if (readable && n.category == fsr::CatImage && n.size < (i64(60) << 20)) {
         std::vector<std::uint8_t> data;
         if (ReadNodeToMemory(i, data, 60u << 20)) {
@@ -949,6 +987,7 @@ struct RestoreJob {
     i64 diskSize = 0;
     rescue::RangeMap missing, bad;
     bool waitForPending = false;
+    std::uint64_t waitSeq = 0;  // Leseanforderung, auf die gewartet wird
 };
 
 struct RestoreResult {
@@ -1002,11 +1041,11 @@ void DoRestore(RestoreJob& job, std::atomic<bool>& cancel, const std::function<v
                     std::lock_guard<std::mutex> lock(job.live->mu);
                     job.missing = job.live->missing;
                     job.bad = job.live->bad;
-                    done = job.live->finished;
+                    done = job.live->finished || job.live->prioDoneSeq >= job.waitSeq;
                 }
                 if (done || fsr::BytesInRanges(n, job.missing) == 0) break;
-                progress(idx - 1, L"Warte auf Sicherung: " + W(n.name));
-                Sleep(500);
+                progress(idx - 1, L"Lese vom Datenträger: " + W(n.name));
+                Sleep(200);
             }
         }
         progress(idx, W(n.name));
@@ -1150,11 +1189,12 @@ std::vector<std::int32_t> SelectedFiles(bool onlyPending) {
     return out;
 }
 
-void RequestPriority(const std::vector<std::int32_t>& files) {
-    if (!g->s.live || files.empty()) return;
+std::uint64_t RequestPriority(const std::vector<std::int32_t>& files) {
+    if (!g->s.live || files.empty()) return 0;
     auto r = RangesOf(files);
     std::lock_guard<std::mutex> lock(g->s.live->mu);
     g->s.live->priority.insert(g->s.live->priority.end(), r.begin(), r.end());
+    return ++g->s.live->prioSeq;
 }
 
 void StartRestore() {
@@ -1162,7 +1202,24 @@ void StartRestore() {
     std::vector<std::int32_t> files = SelectedFiles(false);
     if (files.empty()) return;
     bool wait = false;
-    if (g->s.live && !g->s.finished) {
+    std::uint64_t waitSeq = 0;
+    if (g->s.explore) {
+        std::vector<std::int32_t> pending = SelectedFiles(true);
+        if (!pending.empty() && g->s.finished) {
+            std::vector<std::int32_t> ready;
+            for (std::int32_t i : files)
+                if (fsr::BytesInRanges(N(i), g->s.missing) == fsr::BytesInRanges(N(i), g->s.bad)) ready.push_back(i);
+            std::wstring msg = FmtNum(files.size() - ready.size()) +
+                               L" Dateien wurden noch nicht vom Datenträger gelesen, und der Explorer ist beendet.\n"
+                               L"Bitte „Laufwerk durchsuchen“ erneut starten. Die bereits gelesenen werden jetzt kopiert.";
+            MessageBoxW(g->hwnd, msg.c_str(), L"Wiederherstellen", MB_ICONINFORMATION);
+            files.swap(ready);
+            if (files.empty()) return;
+        } else if (!pending.empty()) {
+            waitSeq = RequestPriority(pending);  // werden beim Kopieren direkt vom Datenträger gelesen
+            wait = true;
+        }
+    } else if (g->s.live && !g->s.finished) {
         std::vector<std::int32_t> pending = SelectedFiles(true);
         if (!pending.empty()) {
             std::wstring msg = FmtNum(pending.size()) +
@@ -1172,7 +1229,7 @@ void StartRestore() {
             int r = MessageBoxW(g->hwnd, msg.c_str(), L"Wiederherstellen", MB_YESNOCANCEL | MB_ICONQUESTION);
             if (r == IDCANCEL) return;
             if (r == IDYES) {
-                RequestPriority(pending);
+                waitSeq = RequestPriority(pending);
                 wait = true;
             } else {
                 std::vector<std::int32_t> ready;
@@ -1199,6 +1256,7 @@ void StartRestore() {
     job->missing = g->s.missing;
     job->bad = g->s.bad;
     job->waitForPending = wait;
+    job->waitSeq = waitSeq;
     g->cancelRestore = false;
     g->restoring = true;
     g->restoreDone = 0;
@@ -1251,8 +1309,10 @@ void Relayout() {
     int tw = TextWidth(g->fBold, L"Nur intakte") + S(46);
     MoveWindow(g->toggleIntact, right - tw, y, tw, h, TRUE);
     right -= tw + S(6);
-    tw = TextWidth(g->fBold, L"Gelöschte zeigen") + S(46);
-    MoveWindow(g->toggleDeleted, right - tw, y, tw, h, TRUE);
+    // über dem Ordnerbaum: Vorhandene / Gelöschte
+    int half = (l.tree.right - l.tree.left - S(6)) / 2;
+    MoveWindow(g->toggleExisting, l.tree.left, S(106), half, S(28), TRUE);
+    MoveWindow(g->toggleDeleted, l.tree.left + half + S(6), S(106), half, S(28), TRUE);
 
     MoveWindow(g->tree, l.tree.left, l.tree.top, l.tree.right - l.tree.left, l.tree.bottom - l.tree.top, TRUE);
     MoveWindow(g->list, l.list.left, l.list.top, l.list.right - l.list.left, l.list.bottom - l.list.top, TRUE);
@@ -1343,7 +1403,12 @@ void UpdateHeader() {
     Session& s = g->s;
     std::wstring t = FileNameOf(s.image);
     if (s.cat) t += L"   ·   " + FmtNum(s.totalFiles) + L" Dateien";
-    if (g->imageOnly) {
+    if (s.explore) {
+        i64 readBytes = s.diskSize - s.missing.totalBytes();
+        t += s.finished ? L"   ·   Explorer beendet – nur bereits gelesene Dateien verfügbar"
+                        : L"   ·   Explorer: Dateien werden erst beim Ansehen oder Kopieren gelesen (bisher " +
+                              FormatBytes(readBytes) + L" vom Datenträger)";
+    } else if (g->imageOnly) {
         i64 m = s.missing.totalBytes();
         t += m > 0 ? L"   ·   " + FormatBytes(m) + L" des Abbilds waren unlesbar (laut Fortschrittskarte)"
                    : L"   ·   Abbild vollständig lesbar";
@@ -1542,7 +1607,9 @@ void Create(HWND hwnd) {
     g->driveIcon = fd.iIcon;
 
     for (int c = -1; c < fsr::CatCount; ++c) g->chips[c + 1] = MakeBtn(hwnd, L"", ID_CHIP_ALL + c + 1, BKind::Chip);
-    g->toggleDeleted = MakeBtn(hwnd, L"Gelöschte zeigen", ID_TOGGLE_DELETED, BKind::Toggle);
+    g->toggleExisting = MakeBtn(hwnd, L"Vorhandene", ID_TOGGLE_EXISTING, BKind::Toggle);
+    g_on[g->toggleExisting] = true;
+    g->toggleDeleted = MakeBtn(hwnd, L"Gelöschte", ID_TOGGLE_DELETED, BKind::Toggle);
     g->toggleIntact = MakeBtn(hwnd, L"Nur intakte", ID_TOGGLE_INTACT, BKind::Toggle);
     g_on[g->toggleDeleted] = g->showDeleted;
     g->search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd,
@@ -1628,9 +1695,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(g->list, nullptr, FALSE);
                 UpdateSelectionUi();
                 if (g->previewNode >= 0) {
-                    // Vorschau nachladen, wenn die Datei inzwischen gesichert ist
-                    FState st = StateOf(g->previewNode);
-                    if (st != FState::Pending && !g->thumb) LoadPreview();
+                    // Vorschau nachladen, wenn die Datei inzwischen gesichert/gelesen ist
+                    if (g->previewWaitSeq) {
+                        if (g->s.prioDoneSeq >= g->previewWaitSeq || g->s.finished) LoadPreview();
+                    } else if (!g->s.explore && StateOf(g->previewNode) != FState::Pending && !g->thumb) {
+                        LoadPreview();
+                    }
                 }
             }
         } else if (wp == ID_TIMER_PREVIEW) {
@@ -1658,13 +1728,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RebuildView();
         } else if (id == ID_TOGGLE_DELETED) {
             g->showDeleted = !g->showDeleted;
+            if (!g->showExisting && !g->showDeleted) g->showExisting = true;
             g_on[g->toggleDeleted] = g->showDeleted;
+            g_on[g->toggleExisting] = g->showExisting;
+            InvalidateRect(g->toggleExisting, nullptr, FALSE);
             InvalidateRect(g->toggleDeleted, nullptr, FALSE);
             if (g->s.cat) {
                 std::int32_t keep = g->scope;
                 FillTreeRoots();
                 if (keep >= 0) SelectNodeInTree(keep);
             }
+        } else if (id == ID_TOGGLE_EXISTING) {
+            g->showExisting = !g->showExisting;
+            if (!g->showExisting && !g->showDeleted) g->showDeleted = true;  // nie beides aus
+            g_on[g->toggleExisting] = g->showExisting;
+            g_on[g->toggleDeleted] = g->showDeleted;
+            InvalidateRect(g->toggleExisting, nullptr, FALSE);
+            InvalidateRect(g->toggleDeleted, nullptr, FALSE);
+            RebuildView();
         } else if (id == ID_TOGGLE_INTACT) {
             g->onlyIntact = !g->onlyIntact;
             g_on[g->toggleIntact] = g->onlyIntact;
@@ -1680,7 +1761,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UpdateSelectionUi();
         } else if (id == ID_PRIORITY && g->s.cat) {
             auto pending = SelectedFiles(true);
-            RequestPriority(pending);
+            (void)RequestPriority(pending);
             MessageBoxW(hwnd, (FmtNum(pending.size()) + L" Dateien werden jetzt bevorzugt gesichert.\nDer Zustand wechselt "
                                                          L"auf „Intakt“, sobald sie kopiert sind.").c_str(),
                         L"Zuerst sichern", MB_ICONINFORMATION);

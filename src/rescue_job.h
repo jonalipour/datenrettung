@@ -29,6 +29,9 @@ struct LiveState {
     bool finished = false;         // Sicherung beendet (fertig oder abgebrochen)
     bool complete = false;         // alle Durchgänge vollständig durchlaufen
     std::vector<std::pair<rescue::i64, rescue::i64>> priority;  // vom Benutzer vorgezogene Bereiche
+    std::uint64_t prioSeq = 0;      // Nummer der letzten Anforderung (Oberfläche erhöht)
+    std::uint64_t prioDoneSeq = 0;  // bis zu dieser Nummer sind alle Anforderungen erledigt
+    bool exploreOnly = false;       // Explorer-Modus: nur bei Bedarf lesen
     std::uint64_t version = 0;     // wird bei jeder Aktualisierung erhöht
 };
 
@@ -42,6 +45,7 @@ struct JobConfig {
     bool keepTimestamps = true;
     std::shared_ptr<LiveState> live;  // nur Laufwerk-Modus: Dateiliste live bereitstellen
     bool treatAsDevice = false;       // Quelle (Datei) wie ein ganzes Laufwerk sichern
+    bool exploreOnly = false;         // nur Verwaltungsdaten + angeforderte Dateien lesen (Explorer)
 };
 
 // Zustand eines Blocks in der Blockkarte

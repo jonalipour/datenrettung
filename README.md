@@ -75,9 +75,26 @@ Im Zielordner entstehen zusätzlich:
 | Wiederholungen | Zusätzliche Durchgänge über die verbliebenen Fehlerstellen in Phase 2. | 1 |
 | Nacharbeiten | Phase 2 ein/aus. Aus = nur schnelles Kopieren. | an |
 
-### Ganzes Laufwerk sichern – mit Dateiliste, Vorschau und Auswahl (empfohlen bei Defekten)
+### Laufwerk durchsuchen – eigener Datei-Explorer, unabhängig von Windows
 
-Über **Laufwerk…** die defekte Festplatte, SD-Karte oder den USB-Stick wählen und starten.
+Über **Laufwerk…** den Datenträger wählen (oder einen Laufwerksbuchstaben wie `E:` eingeben)
+und **„Laufwerk durchsuchen“** klicken. Das Programm liest den Datenträger direkt – ohne
+Windows-Laufwerksbuchstaben, auch wenn Windows ihn „formatieren“ will oder der Explorer hängt:
+
+- Nach Sekunden erscheint der Explorer mit **allen vorhandenen und gelöschten Dateien**
+  (umschaltbar: *Vorhandene* / *Gelöschte*), Ordnerbaum, Typ-Filter, Suche und Vorschau.
+- Es werden **nur die Verwaltungsdaten** gelesen. Der Inhalt einer Datei wird erst gelesen,
+  wenn man sie ansieht oder kopiert – mit denselben Schutzmechanismen (Timeout, Überspringen,
+  Nachlesen). Bei einer 128-GB-Karte, von der man nur die Fotos braucht, spart das Stunden
+  und schont die Karte.
+- Häkchen setzen → **„Ausgewählte wiederherstellen …“** → Dateien werden mit Ordnern, Namen und
+  Zeitstempeln kopiert; gelöschte landen unter „Gelöschte Dateien“.
+- Das Gelesene landet in einem Zwischenspeicher im Zielordner (`.img`, platzsparend als
+  Sparse-Datei auf NTFS). Ein späteres „Komplett sichern“ mit demselben Ziel baut darauf auf.
+
+### Komplett sichern – mit Dateiliste, Vorschau und Auswahl (empfohlen bei starken Defekten)
+
+Über **Laufwerk…** die defekte Festplatte, SD-Karte oder den USB-Stick wählen und **„Komplett sichern“** klicken.
 Das Programm arbeitet dann so:
 
 1. **Verwaltungsdaten zuerst:** Es liest gezielt die Ordner- und Dateiverwaltung des

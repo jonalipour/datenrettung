@@ -66,6 +66,11 @@ i64 FileSource::read(i64 off, void* buf, std::size_t len) {
     std::memset(b, 0, len);
     i64 bad = 0;
     i64 end = off + static_cast<i64>(len);
+    if (end > fileSize_ && f_) {
+        // Das Abbild kann während des Lesens wachsen (laufende Sicherung) -> Größe neu bestimmen
+        std::fseek(f_, 0, SEEK_END);
+        fileSize_ = Tell(f_);
+    }
     // Teile hinter dem Dateiende (Abbild noch nicht fertig) gelten als fehlend
     i64 readable = std::max<i64>(0, std::min(end, fileSize_) - off);
     if (off >= 0 && readable > 0 && f_ && Seek(f_, off)) {

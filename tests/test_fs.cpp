@@ -151,6 +151,22 @@ int main(int argc, char** argv) {
     CHECK(CategoryFromName("film.mov") == CatVideo);
     CHECK(CategoryFromName("brief.docx") == CatDocument);
     CHECK(CategoryFromName("ohne_endung") == CatOther);
+    // FileSource: Abbild wächst während des Lesens (Explorer-/Live-Modus)
+    {
+        const char* tmp = "test_fs_wachsend.tmp";
+        std::FILE* f = std::fopen(tmp, "wb");
+        std::fputs("AAAA", f);
+        std::fflush(f);
+        FileSource src;
+        CHECK(src.open(tmp));
+        src.setSize(8);
+        std::fputs("BBBB", f);
+        std::fflush(f);
+        char buf[8] = {};
+        CHECK(src.read(0, buf, 8) == 0 && std::memcmp(buf, "AAAABBBB", 8) == 0);
+        std::fclose(f);
+        std::remove(tmp);
+    }
     // Dateikopf-Prüfung und Namen
     {
         const std::uint8_t jpg[] = {0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10};

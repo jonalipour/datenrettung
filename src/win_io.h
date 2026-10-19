@@ -110,6 +110,7 @@ public:
     bool open(const std::wstring& path, bool keepExisting);
     bool write(rescue::i64 offset, const void* data, std::uint32_t len) override;
     bool setSize(rescue::i64 size);
+    bool makeSparse();  // nicht geschriebene Bereiche belegen keinen Platz (NTFS)
     void setTimes(const FILETIME* c, const FILETIME* a, const FILETIME* w);
     void close();
     DWORD lastError() const { return lastErr_; }

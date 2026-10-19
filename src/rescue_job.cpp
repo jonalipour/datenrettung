@@ -377,7 +377,10 @@ void Runner::scanFileSystems(rescue::Reader& r, rescue::Writer& w, RangeMap& map
                            L" Dokumente, " + std::to_wstring(perCat[fsr::CatAudio]) + L" Musik), davon " +
                            std::to_wstring(deleted) + L" gelöscht.";
     Log(summary);
-    Log(L"Die Dateiliste ist schon jetzt einsehbar („Gefundene Dateien“). Die Sicherung läuft weiter.");
+    if (cfg_.exploreOnly)
+        Log(L"Dateien jetzt ansehen, auswählen und kopieren – gelesen wird nur, was angefordert wird.");
+    else
+        Log(L"Die Dateiliste ist schon jetzt einsehbar („Dateiliste“). Die Sicherung läuft weiter.");
     {
         std::lock_guard<std::mutex> lock(live_->mu);
         live_->catalog = cat;
@@ -391,20 +394,31 @@ PassResult Runner::deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& ma
     rescue::CopyState cst;
     i64 cursor = 0;
     const i64 chunk = i64(64) << 20;
+    const bool explore = cfg_.exploreOnly;
     std::wstring normalStatus = status_;
+    if (explore) {
+        normalStatus = L"Explorer-Modus – Dateien werden nur bei Bedarf vom Datenträger gelesen";
+        status_ = normalStatus;
+        ui(true);
+    }
     while (!stopped()) {
-        // 1) vom Benutzer vorgezogene Dateien zuerst
+        // 1) vom Benutzer angeforderte Dateien (Vorrang / Vorschau / Wiederherstellen)
         std::vector<std::pair<i64, i64>> prio;
+        std::uint64_t seq = 0;
         if (live_) {
             std::lock_guard<std::mutex> lock(live_->mu);
             prio.swap(live_->priority);
+            seq = live_->prioSeq;
         }
         if (!prio.empty()) {
             i64 total = 0;
             for (auto& p : prio) total += map.bytesIn(std::max<i64>(0, p.first), std::min(size, p.second));
             if (total > 0) {
-                Log(L"Vorrang: sichere zuerst die ausgewählten Dateien (" + FormatBytes(total) + L") ...");
-                status_ = L"Phase 1 – Vorrang für ausgewählte Dateien (" + FormatBytes(total) + L")";
+                if (!explore || total > (i64(8) << 20))
+                    Log(std::wstring(explore ? L"Lese ausgewählte Dateien (" : L"Vorrang: sichere zuerst die ausgewählten Dateien (") +
+                        FormatBytes(total) + L") ...");
+                status_ = std::wstring(explore ? L"Lese ausgewählte Dateien vom Datenträger (" : L"Phase 1 – Vorrang für ausgewählte Dateien (") +
+                          FormatBytes(total) + L")";
                 ui(true);
             }
             for (auto& p : prio) {
@@ -417,11 +431,23 @@ PassResult Runner::deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& ma
                 map.assignRange(a, z, part);
                 if (res != PassResult::Done) return res;
             }
-            if (total > 0) {
-                Log(L"Vorrang erledigt – weiter mit der normalen Reihenfolge.");
-                publish(map, true);
-                status_ = normalStatus;
+            publish(map, true);
+            if (live_) {
+                std::lock_guard<std::mutex> lock(live_->mu);
+                live_->prioDoneSeq = std::max(live_->prioDoneSeq, seq);
+                ++live_->version;
             }
+            if (total > 0) {
+                if (!explore) Log(L"Vorrang erledigt – weiter mit der normalen Reihenfolge.");
+                status_ = normalStatus;
+                ui(true);
+            }
+        }
+        if (explore) {
+            // Explorer-Modus: nichts weiter kopieren, auf Anforderungen warten
+            if (!checkpoint()) break;
+            Sleep(150);
+            continue;
         }
         // 2) nächster Abschnitt in normaler Reihenfolge
         i64 first = -1;
@@ -585,7 +611,11 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
         }
 
         WinWriter w;
-        if (!w.open(t.dst, keepExisting)) {
+        bool opened = w.open(t.dst, keepExisting);
+        if (opened && t.isDevice && !w.makeSparse())
+            Log(L"Hinweis: Das Ziel-Laufwerk kann keine Sparse-Dateien (z.B. FAT32/exFAT). Das Abbild belegt dort mehr Platz, "
+                L"und Lücken müssen mit Nullen aufgefüllt werden – ein NTFS-Ziel ist schneller.");
+        if (!opened) {
             DWORD err = w.lastError();
             Log(L"[FEHLER] Zieldatei kann nicht angelegt werden: " + t.dst + L" – " + ErrorText(err));
             if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) {
@@ -924,7 +954,12 @@ void Runner::run() {
         Log(L"Hinweis: Ohne Administratorrechte können geschützte Ordner (z.B. andere Benutzerprofile) evtl. nicht gelesen werden.");
 
     if (isDevice) {
-        Log(L"Modus: ganzes Laufwerk als Image -> " + dstFile);
+        if (cfg_.exploreOnly) {
+            Log(L"Modus: Laufwerk durchsuchen (Explorer). Zwischenspeicher: " + dstFile);
+            Log(L"Es werden nur die Verwaltungsdaten und die ausgewählten Dateien gelesen – nicht der ganze Datenträger.");
+        } else {
+            Log(L"Modus: ganzes Laufwerk als Image -> " + dstFile);
+        }
         Log(L"Ablauf: 1. Verwaltungsdaten lesen -> Dateiliste erscheint  2. alles kopieren  3. defekte Stellen nacharbeiten.");
         Log(L"        Dateien können jederzeit unter „Gefundene Dateien“ angesehen, vorgezogen und wiederhergestellt werden.");
         FileTask t;
@@ -1017,6 +1052,12 @@ void Runner::run() {
         live_->finished = true;
         live_->complete = !stopped();
         ++live_->version;
+    }
+    if (cfg_.exploreOnly) {
+        status_ = L"Explorer beendet. Bereits gelesene Daten bleiben im Zwischenspeicher (Abbild) erhalten.";
+        Log(L"Explorer-Modus beendet.");
+        ui(true);
+        return;
     }
     writeReport();
     ui(true);

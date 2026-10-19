@@ -378,6 +378,11 @@ bool WinWriter::write(i64 offset, const void* data, std::uint32_t len) {
     return true;
 }
 
+bool WinWriter::makeSparse() {
+    DWORD ret = 0;
+    return DeviceIoControl(h_, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr) != FALSE;
+}
+
 bool WinWriter::setSize(i64 size) {
     FILE_END_OF_FILE_INFO info{};
     info.EndOfFile.QuadPart = size;

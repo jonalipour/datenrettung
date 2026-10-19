@@ -28,7 +28,7 @@ constexpr UINT WM_APP_CATALOG = WM_APP + 5;
 enum : int {
     ID_EDIT_SRC = 101, ID_BTN_SRC_DIR, ID_BTN_SRC_FILE, ID_BTN_SRC_DRIVE, ID_EDIT_DST, ID_BTN_DST_DIR,
     ID_EDIT_TIMEOUT, ID_EDIT_SKIP, ID_EDIT_RETRIES, ID_CHK_FINESTEP, ID_CHK_TIMESTAMPS,
-    ID_BTN_START, ID_BTN_PAUSE, ID_BTN_STOP, ID_BTN_OPEN_DST, ID_BTN_CLEAR_LOG, ID_EDIT_LOG, ID_BTN_ADMIN, ID_DASH, ID_BTN_FILES, ID_BTN_OPEN_IMAGE,
+    ID_BTN_START, ID_BTN_PAUSE, ID_BTN_STOP, ID_BTN_OPEN_DST, ID_BTN_CLEAR_LOG, ID_EDIT_LOG, ID_BTN_ADMIN, ID_DASH, ID_BTN_FILES, ID_BTN_OPEN_IMAGE, ID_BTN_EXPLORE,
     ID_TIMER_FORCECLOSE = 900,
     ID_DRIVE_MENU_BASE = 1000,
 };
@@ -62,7 +62,7 @@ const COLORREF cBlockBad = Hex(0xE04B4B);
 // ------------------------------------------------------------------ Zustand
 
 HWND hMainWnd, hEditSrc, hEditDst, hEditTimeout, hEditSkip, hEditRetries, hChkFineStep, hChkTimestamps;
-HWND hBtnStart, hBtnPause, hBtnStop, hEditLog, hDash, hBtnFiles, hBtnOpenImage;
+HWND hBtnStart, hBtnPause, hBtnStop, hEditLog, hDash, hBtnFiles, hBtnOpenImage, hBtnExplore;
 std::shared_ptr<job::LiveState> g_live;
 bool g_treatAsDevice = false;  // Startoption --als-laufwerk (Datei wie Laufwerk sichern)
 std::vector<HWND> g_lockWhileRunning;
@@ -556,6 +556,7 @@ void PaintMain(HWND hwnd) {
 
 void SetRunningUi(bool running) {
     EnableWindow(hBtnStart, !running);
+    EnableWindow(hBtnExplore, !running);
     EnableWindow(hBtnPause, running);
     EnableWindow(hBtnStop, running);
     SetWindowTextW(hBtnPause, L"Pause");
@@ -569,9 +570,23 @@ void SetStatusText(const std::wstring& s) {
     InvalidateRect(hDash, nullptr, FALSE);
 }
 
-void StartRescue(HWND hwnd) {
+void StartRescue(HWND hwnd, bool explore) {
     job::JobConfig cfg;
     cfg.src = GetText(hEditSrc);
+    if (explore) {
+        // Laufwerksbuchstabe ("E:" oder "E:\") -> Partition direkt lesen
+        std::wstring s = cfg.src;
+        while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+        if (s.size() == 2 && s[1] == L':') cfg.src = std::wstring(L"\\\\.\\") + s;
+        if (!IsDevicePath(cfg.src) && !g_treatAsDevice) {
+            MessageBoxW(hwnd, L"„Laufwerk durchsuchen“ liest einen Datenträger direkt – unabhängig von Windows.\n\n"
+                              L"Bitte zuerst über „Laufwerk …“ die Festplatte, SD-Karte oder den USB-Stick wählen "
+                              L"(oder einen Laufwerksbuchstaben wie E: eingeben).",
+                        L"Laufwerk durchsuchen", MB_ICONINFORMATION);
+            return;
+        }
+        cfg.exploreOnly = true;
+    }
     cfg.dst = GetText(hEditDst);
     try { cfg.timeoutMs = std::stoul(GetText(hEditTimeout)); } catch (...) { cfg.timeoutMs = 1500; }
     try { cfg.skipKB = std::stoll(GetText(hEditSkip)); } catch (...) { cfg.skipKB = 1024; }
@@ -592,7 +607,7 @@ void StartRescue(HWND hwnd) {
         MessageBoxW(hwnd, (warning + L"\n\nTrotzdem fortfahren?").c_str(), L"Achtung", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         return;
     if (IsDevicePath(cfg.src) && !g_elevated && !g_treatAsDevice) {
-        if (MessageBoxW(hwnd, L"Für das Sichern eines ganzen Laufwerks werden Administratorrechte benötigt.\n\n"
+        if (MessageBoxW(hwnd, L"Für den direkten Zugriff auf ein Laufwerk werden Administratorrechte benötigt.\n\n"
                               L"Programm jetzt als Administrator neu starten?",
                         kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
             RestartAsAdmin(hwnd);
@@ -619,6 +634,7 @@ void StartRescue(HWND hwnd) {
     if (IsDevicePath(cfg.src) || cfg.treatAsDevice) {
         // Laufwerk-Modus: Dateiliste wird live bereitgestellt
         g_live = std::make_shared<job::LiveState>();
+        g_live->exploreOnly = cfg.exploreOnly;
         cfg.live = g_live;
         EnableWindow(hBtnFiles, FALSE);
         SetWindowTextW(hBtnFiles, L"Dateiliste wird gelesen …");
@@ -635,7 +651,7 @@ void StartRescue(HWND hwnd) {
 void ShowDriveMenu(HWND hwnd) {
     g_drives = ListDrives();
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Ganzes Laufwerk Sektor für Sektor als Image (.img) sichern:");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Datenträger wählen – danach „Laufwerk durchsuchen“ oder „Komplett sichern“:");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     bool partitions = false;
     for (size_t i = 0; i < g_drives.size(); ++i) {
@@ -725,11 +741,12 @@ void CreateUi(HWND hwnd) {
                           b1, b2, b3, b4};
 
     // Steuerung
-    hBtnStart = MakeButton(hwnd, L"Rettung starten", 16, 324, 220, 40, ID_BTN_START, BtnKind::Primary);
-    hBtnPause = MakeButton(hwnd, L"Pause", 244, 324, 130, 40, ID_BTN_PAUSE, BtnKind::Warning);
-    hBtnStop = MakeButton(hwnd, L"Abbrechen", 382, 324, 130, 40, ID_BTN_STOP, BtnKind::Danger);
-    hBtnFiles = MakeButton(hwnd, L"Gefundene Dateien", 528, 324, 200, 40, ID_BTN_FILES, BtnKind::Accent);
-    hBtnOpenImage = MakeButton(hwnd, L"Abbild öffnen …", 736, 324, 152, 40, ID_BTN_OPEN_IMAGE, BtnKind::Secondary);
+    hBtnExplore = MakeButton(hwnd, L"Laufwerk durchsuchen", 16, 324, 188, 40, ID_BTN_EXPLORE, BtnKind::Accent);
+    hBtnStart = MakeButton(hwnd, L"Komplett sichern", 212, 324, 160, 40, ID_BTN_START, BtnKind::Primary);
+    hBtnPause = MakeButton(hwnd, L"Pause", 380, 324, 96, 40, ID_BTN_PAUSE, BtnKind::Warning);
+    hBtnStop = MakeButton(hwnd, L"Beenden", 484, 324, 104, 40, ID_BTN_STOP, BtnKind::Danger);
+    hBtnFiles = MakeButton(hwnd, L"Dateiliste", 600, 324, 150, 40, ID_BTN_FILES, BtnKind::Secondary);
+    hBtnOpenImage = MakeButton(hwnd, L"Abbild öffnen …", 758, 324, 130, 40, ID_BTN_OPEN_IMAGE, BtnKind::Secondary);
     EnableWindow(hBtnFiles, FALSE);
 
     // Dashboard
@@ -858,7 +875,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::lock_guard<std::mutex> lock(g_live->mu);
                 if (g_live->catalog) files = g_live->catalog->fileCount();
             }
-            std::wstring t = L"Gefundene Dateien (" + std::to_wstring(files) + L")";
+            std::wstring t = L"Dateiliste (" + std::to_wstring(files) + L")";
             SetWindowTextW(hBtnFiles, t.c_str());
             EnableWindow(hBtnFiles, TRUE);
             results::ShowLive(hwnd, g_live);  // sofort anzeigen – die Sicherung läuft weiter
@@ -892,8 +909,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (id >= ID_DRIVE_MENU_BASE && id < ID_DRIVE_MENU_BASE + static_cast<int>(g_drives.size())) {
             SetWindowTextW(hEditSrc, g_drives[static_cast<size_t>(id - ID_DRIVE_MENU_BASE)].path.c_str());
-            SetStatusText(L"Laufwerk-Modus: Der ganze Datenträger wird Sektor für Sektor als .img-Datei gesichert "
-                          L"(braucht so viel freien Platz, wie er groß ist).");
+            SetStatusText(L"Datenträger gewählt. „Laufwerk durchsuchen“ zeigt sofort alle vorhandenen und gelöschten Dateien; "
+                          L"„Komplett sichern“ kopiert zusätzlich den ganzen Datenträger.");
         } else if (id == ID_BTN_SRC_DIR && !g_running) {
             std::wstring p = PickPath(hwnd, true);
             if (!p.empty()) SetWindowTextW(hEditSrc, p.c_str());
@@ -921,7 +938,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (id == ID_BTN_ADMIN) {
             if (!g_running) RestartAsAdmin(hwnd);
         } else if (id == ID_BTN_START && !g_running) {
-            StartRescue(hwnd);
+            StartRescue(hwnd, false);
+        } else if (id == ID_BTN_EXPLORE && !g_running) {
+            StartRescue(hwnd, true);
         } else if (id == ID_BTN_PAUSE && g_running) {
             bool nowPaused = !job::g_paused;
             job::g_paused = nowPaused;
