@@ -1,6 +1,9 @@
 #include "rescue_job.h"
 
+#include "fs/catalog.h"
+
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
 #include <memory>
 #include <mutex>
@@ -173,9 +176,73 @@ struct FileTask {
 
 enum class Outcome { Complete, Damaged, Skipped, Failed, Stopped, Fatal };
 
+// ================================================================ Live-Quelle
+// Liefert dem Dateisystem-Leser Daten direkt vom (defekten) Laufwerk: was noch fehlt,
+// wird mit allen Schutzmechanismen gelesen und ins Abbild geschrieben, dann aus dem
+// Abbild gelesen. So werden die Verwaltungsdaten zuerst gesichert.
+class LiveSource : public fsr::Source {
+public:
+    LiveSource(rescue::Reader& r, rescue::Writer& w, RangeMap& map, const rescue::Config& cfg, const rescue::Hooks& hooks,
+               const std::wstring& image, i64 size)
+        : r_(r), w_(w), map_(map), cfg_(cfg), hooks_(hooks), image_(image), size_(size) {}
+    ~LiveSource() override {
+        if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
+    }
+    PassResult result = PassResult::Done;
+
+    i64 size() const override { return size_; }
+
+    i64 read(i64 off, void* buf, std::size_t len) override {
+        auto* b = static_cast<std::uint8_t*>(buf);
+        std::memset(b, 0, len);
+        if (off < 0 || off >= size_) return static_cast<i64>(len);
+        i64 end = std::min(off + static_cast<i64>(len), size_);
+        const i64 g = 64 * 1024;
+        i64 a = (off / g) * g, z = std::min(size_, ((end + g - 1) / g) * g);
+        if (result == PassResult::Done && map_.bytesIn(a, z) > 0) fetch(a, z);
+        readImage(off, b, static_cast<std::size_t>(end - off));
+        i64 bad = static_cast<i64>(len) - (end - off);
+        map_.forEachIn(off, end, [&](i64 s, i64 e) {
+            std::memset(b + (s - off), 0, static_cast<std::size_t>(e - s));
+            bad += e - s;
+        });
+        return bad;
+    }
+
+private:
+    void fetch(i64 a, i64 z) {
+        RangeMap part = map_.slice(a, z);
+        PassResult r = rescue::copyPass(r_, w_, part, cfg_, hooks_);
+        if (r == PassResult::Done && !part.empty()) r = rescue::trimPass(r_, w_, part, cfg_, hooks_);
+        if (r == PassResult::Done && !part.empty()) r = rescue::scrapePass(r_, w_, part, cfg_, hooks_);
+        map_.assignRange(a, z, part);
+        if (r != PassResult::Done) result = r;
+    }
+    void readImage(i64 off, std::uint8_t* b, std::size_t len) {
+        if (h_ == INVALID_HANDLE_VALUE)
+            h_ = CreateFileW(ToLongPath(image_).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h_ == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFF);
+        ov.OffsetHigh = static_cast<DWORD>(static_cast<std::uint64_t>(off) >> 32);
+        DWORD n = 0;
+        ReadFile(h_, b, static_cast<DWORD>(len), &n, &ov);  // hinter dem Dateiende bleibt es bei Nullen
+    }
+
+    rescue::Reader& r_;
+    rescue::Writer& w_;
+    RangeMap& map_;
+    const rescue::Config& cfg_;
+    const rescue::Hooks& hooks_;
+    std::wstring image_;
+    i64 size_;
+    HANDLE h_ = INVALID_HANDLE_VALUE;
+};
+
 class Runner {
 public:
-    Runner(const JobConfig& cfg, const JobCallbacks& cb) : cfg_(cfg), cb_(cb) {
+    Runner(const JobConfig& cfg, const JobCallbacks& cb) : cfg_(cfg), cb_(cb), live_(cfg.live) {
         rc_.minSkip = std::max<i64>(4, cfg.skipKB) * 1024;
         rc_.maxSkip = std::max<i64>(rc_.minSkip, i64(256) << 20);
         startTick_ = GetTickCount64();
@@ -214,6 +281,12 @@ private:
     double speedBps_ = -1;  // geglättete Geschwindigkeit in Byte/s
     bool fatal_ = false;
     bool folderMode_ = false;
+    std::shared_ptr<LiveState> live_;
+    ULONGLONG lastPublish_ = 0;
+    void publish(const RangeMap& map, bool force);
+    PassResult deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks);
+    void scanFileSystems(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
+                         const rescue::Hooks& hooks, PassResult& res);
 
     // aktuell bearbeitetes Ziel (für Blockkarte und Restzeit)
     const RangeMap* curMap_ = nullptr;
@@ -248,7 +321,122 @@ void Runner::ui(bool force) {
     st_.status = status_;
     st_.folderMode = folderMode_;
     fillTargetStats();
+    if (curMap_ && curDevice_) publish(*curMap_, force);
     if (cb_.stats) cb_.stats(st_);
+}
+
+void Runner::publish(const RangeMap& map, bool force) {
+    if (!live_) return;
+    ULONGLONG now = GetTickCount64();
+    if (!force && now - lastPublish_ < 1000) return;
+    lastPublish_ = now;
+    std::lock_guard<std::mutex> lock(live_->mu);
+    live_->missing = map;
+    live_->bad = curBad_;
+    ++live_->version;
+}
+
+void Runner::scanFileSystems(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
+                             const rescue::Hooks& hooks, PassResult& res) {
+    {
+        std::lock_guard<std::mutex> lock(live_->mu);
+        live_->imagePath = image;
+        live_->diskSize = size;
+        live_->scanning = true;
+    }
+    Log(L"Lese zuerst die Verwaltungsdaten (Ordner, Dateinamen, Lage der Dateien) ...");
+    status_ = L"Phase 1 – Verwaltungsdaten lesen (Ordner und Dateinamen) ...";
+    ui(true);
+    LiveSource src(r, w, map, rc_, hooks, image, size);
+    auto cat = std::make_shared<fsr::Catalog>();
+    bool ok = fsr::ScanDisk(src, *cat, [&](const std::string&, std::size_t found) {
+        status_ = L"Phase 1 – Verwaltungsdaten lesen: " + std::to_wstring(found) + L" Dateien gefunden ...";
+        ui(false);
+        return !stopped() && src.result == PassResult::Done;
+    });
+    res = src.result;
+    {
+        std::lock_guard<std::mutex> lock(live_->mu);
+        live_->scanning = false;
+    }
+    if (!ok || res != PassResult::Done) {
+        if (res == PassResult::Done) res = PassResult::Stopped;
+        return;
+    }
+    for (const auto& note : cat->notes) Log(L"   " + Utf8ToWide(note));
+    std::size_t perCat[fsr::CatCount] = {};
+    std::size_t files = 0, deleted = 0;
+    for (const auto& n : cat->nodes) {
+        if (n.isDir() || (n.flags & fsr::NodeDetached)) continue;
+        ++files;
+        ++perCat[n.category];
+        if (n.flags & fsr::NodeDeleted) ++deleted;
+    }
+    std::wstring summary = std::to_wstring(files) + L" Dateien gefunden (" + std::to_wstring(perCat[fsr::CatImage]) + L" Bilder, " +
+                           std::to_wstring(perCat[fsr::CatVideo]) + L" Videos, " + std::to_wstring(perCat[fsr::CatDocument]) +
+                           L" Dokumente, " + std::to_wstring(perCat[fsr::CatAudio]) + L" Musik), davon " +
+                           std::to_wstring(deleted) + L" gelöscht.";
+    Log(summary);
+    Log(L"Die Dateiliste ist schon jetzt einsehbar („Gefundene Dateien“). Die Sicherung läuft weiter.");
+    {
+        std::lock_guard<std::mutex> lock(live_->mu);
+        live_->catalog = cat;
+        ++live_->version;
+    }
+    publish(map, true);
+    if (cb_.catalogReady) cb_.catalogReady();
+}
+
+PassResult Runner::deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks) {
+    rescue::CopyState cst;
+    i64 cursor = 0;
+    const i64 chunk = i64(64) << 20;
+    std::wstring normalStatus = status_;
+    while (!stopped()) {
+        // 1) vom Benutzer vorgezogene Dateien zuerst
+        std::vector<std::pair<i64, i64>> prio;
+        if (live_) {
+            std::lock_guard<std::mutex> lock(live_->mu);
+            prio.swap(live_->priority);
+        }
+        if (!prio.empty()) {
+            i64 total = 0;
+            for (auto& p : prio) total += map.bytesIn(std::max<i64>(0, p.first), std::min(size, p.second));
+            if (total > 0) {
+                Log(L"Vorrang: sichere zuerst die ausgewählten Dateien (" + FormatBytes(total) + L") ...");
+                status_ = L"Phase 1 – Vorrang für ausgewählte Dateien (" + FormatBytes(total) + L")";
+                ui(true);
+            }
+            for (auto& p : prio) {
+                i64 a = std::max<i64>(0, p.first), z = std::min(size, p.second);
+                if (z <= a || map.bytesIn(a, z) == 0) continue;
+                RangeMap part = map.slice(a, z);
+                PassResult res = rescue::copyPass(r, w, part, rc_, hooks);
+                if (res == PassResult::Done && !part.empty()) res = rescue::trimPass(r, w, part, rc_, hooks);
+                if (res == PassResult::Done && !part.empty()) res = rescue::scrapePass(r, w, part, rc_, hooks);
+                map.assignRange(a, z, part);
+                if (res != PassResult::Done) return res;
+            }
+            if (total > 0) {
+                Log(L"Vorrang erledigt – weiter mit der normalen Reihenfolge.");
+                publish(map, true);
+                status_ = normalStatus;
+            }
+        }
+        // 2) nächster Abschnitt in normaler Reihenfolge
+        i64 first = -1;
+        map.forEachIn(cursor, size, [&](i64 s, i64) {
+            if (first < 0) first = s;
+        });
+        if (first < 0) break;
+        i64 a = std::max(cursor, first), z = std::min(size, a + chunk);
+        RangeMap part = map.slice(a, z);
+        PassResult res = rescue::copyPass(r, w, part, rc_, hooks, &cst);
+        map.assignRange(a, z, part);
+        if (res != PassResult::Done) return res;
+        cursor = std::max(z, cst.nextOffset);
+    }
+    return stopped() ? PassResult::Stopped : PassResult::Done;
 }
 
 void Runner::fillTargetStats() {
@@ -484,8 +672,15 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
         }
         ui(true);
 
-        PassResult res;
-        if (phase == 1) {
+        PassResult res = PassResult::Done;
+        if (phase == 1 && t.isDevice && live_) {
+            if (!live_->catalog) scanFileSystems(*reader, w, map, size, t.dst, hooks, res);
+            if (res == PassResult::Done) {
+                status_ = L"Phase 1 – Kopieren: " + shown + L" (" + FormatBytes(size) + L")";
+                ui(true);
+                res = deviceCopy(*reader, w, map, size, hooks);
+            }
+        } else if (phase == 1) {
             res = rescue::copyPass(*reader, w, map, rc_, hooks);
         } else {
             res = rescue::trimPass(*reader, w, map, rc_, hooks);
@@ -681,7 +876,7 @@ void Runner::writeReport() {
 
 void Runner::run() {
     srcRoot_ = cfg_.src;
-    bool isDevice = IsDevicePath(cfg_.src);
+    bool isDevice = IsDevicePath(cfg_.src) || cfg_.treatAsDevice;
     bool srcIsDir = false;
     if (!isDevice) {
         while (srcRoot_.size() > 3 && (srcRoot_.back() == L'\\' || srcRoot_.back() == L'/')) srcRoot_.pop_back();
@@ -702,9 +897,9 @@ void Runner::run() {
             dstRoot_ = cfg_.dst;
             std::wstring name;
             if (isDevice) {
-                std::wstring dev = cfg_.src.substr(4);  // hinter "\\.\"
+                std::wstring dev = IsDevicePath(cfg_.src) ? cfg_.src.substr(4) : FileNameOf(cfg_.src);  // hinter "\\.\"
                 if (dev.size() == 2 && dev[1] == L':') name = std::wstring(L"Partition_") + dev[0] + L".img";
-                else name = dev + L".img";
+                else name = IsDevicePath(cfg_.src) ? dev + L".img" : dev;
             } else {
                 name = FileNameOf(srcRoot_);
             }
@@ -730,8 +925,8 @@ void Runner::run() {
 
     if (isDevice) {
         Log(L"Modus: ganzes Laufwerk als Image -> " + dstFile);
-        Log(L"Hinweis: Hier wird der Datenträger Sektor für Sektor kopiert – einzelne Dateien werden dabei nicht gezählt.");
-        Log(L"         Die Dateien stecken im Image und werden danach z.B. mit PhotoRec/TestDisk herausgeholt.");
+        Log(L"Ablauf: 1. Verwaltungsdaten lesen -> Dateiliste erscheint  2. alles kopieren  3. defekte Stellen nacharbeiten.");
+        Log(L"        Dateien können jederzeit unter „Gefundene Dateien“ angesehen, vorgezogen und wiederhergestellt werden.");
         FileTask t;
         t.src = cfg_.src;
         t.dst = dstFile;
@@ -817,6 +1012,12 @@ void Runner::run() {
         status_ = L"Fertig! " + summary;
     }
     Log(summary);
+    if (live_) {
+        std::lock_guard<std::mutex> lock(live_->mu);
+        live_->finished = true;
+        live_->complete = !stopped();
+        ++live_->version;
+    }
     writeReport();
     ui(true);
 }

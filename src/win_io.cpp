@@ -202,6 +202,10 @@ bool WinReader::open() {
                 if (bps >= 512 && bps <= 65536 && (bps & (bps - 1)) == 0) align_ = bps;
             }
         }
+        if (devSize_ <= 0) {  // normale Datei (z.B. ein Abbild) wie ein Laufwerk behandeln
+            LARGE_INTEGER fs{};
+            if (GetFileSizeEx(h_, &fs)) devSize_ = fs.QuadPart;
+        }
         if (devSize_ <= 0) {
             lastErr_ = GetLastError() ? GetLastError() : ERROR_INVALID_PARAMETER;
             return false;
@@ -551,6 +555,22 @@ std::wstring FormatBytes(i64 bytes) {
     else swprintf(buf, 64, L"%.2f TB", b / (1024.0 * 1024 * 1024 * 1024));
     std::wstring s = buf;
     std::replace(s.begin(), s.end(), L'.', L',');
+    return s;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
     return s;
 }
 

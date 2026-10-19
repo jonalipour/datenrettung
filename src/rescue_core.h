@@ -37,6 +37,23 @@ public:
     bool contains(i64 pos) const;
     i64 bytesIn(i64 start, i64 end) const;  // wie viele Bytes von [start,end) in der Menge liegen
 
+    // Teilmenge innerhalb [start, end) bzw. diesen Abschnitt durch 'part' ersetzen
+    RangeMap slice(i64 start, i64 end) const;
+    void assignRange(i64 start, i64 end, const RangeMap& part);
+
+    // Ruft f(s, e) für jeden Teil der Menge innerhalb von [start, end) auf.
+    template <class F>
+    void forEachIn(i64 start, i64 end, F f) const {
+        if (end <= start || m_.empty()) return;
+        auto it = m_.upper_bound(start);
+        if (it != m_.begin()) --it;
+        for (; it != m_.end() && it->first < end; ++it) {
+            i64 s = it->first > start ? it->first : start;
+            i64 e = it->second < end ? it->second : end;
+            if (e > s) f(s, e);
+        }
+    }
+
     // Textformat:
     //   # datenrettung-map 1
     //   size <dateigroesse>
@@ -83,14 +100,21 @@ enum class PassResult { Done, Stopped, DeviceLost, WriteFailed };
 struct Hooks {
     // Wird regelmäßig aufgerufen. Blockiert bei Pause, liefert false bei Abbruch.
     std::function<bool()> checkpoint;
-    // Neu gerettete Bytes und aktuelle Leseposition.
     // Neu gerettete Bytes und der gerade geschriebene Bereich [offset, offset+length).
     std::function<void(i64 recoveredBytes, i64 offset, i64 length)> progress;
     // Ein Lesefehler ist aufgetreten.
     std::function<void(ReadStatus status, i64 offset, i64 length)> error;
 };
 
-PassResult copyPass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, const Hooks& hooks);
+// Zustand des Überspringens, der über mehrere Aufrufe erhalten bleiben kann (abschnittsweises Kopieren)
+struct CopyState {
+    i64 skip = 0;
+    int errorsInRow = 0;
+    i64 nextOffset = 0;  // wo es nach dem letzten Aufruf weitergehen würde (kann hinter einem Sprung liegen)
+};
+
+PassResult copyPass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, const Hooks& hooks,
+                    CopyState* state = nullptr);
 PassResult trimPass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, const Hooks& hooks);
 PassResult scrapePass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, const Hooks& hooks);
 

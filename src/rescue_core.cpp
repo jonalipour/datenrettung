@@ -67,6 +67,17 @@ i64 RangeMap::bytesIn(i64 start, i64 end) const {
     return total;
 }
 
+RangeMap RangeMap::slice(i64 start, i64 end) const {
+    RangeMap r;
+    forEachIn(start, end, [&](i64 s, i64 e) { r.m_[s] = e; });
+    return r;
+}
+
+void RangeMap::assignRange(i64 start, i64 end, const RangeMap& part) {
+    remove(start, end);
+    part.forEachIn(start, end, [&](i64 s, i64 e) { add(s, e); });
+}
+
 std::string RangeMap::serialize(i64 size) const {
     std::ostringstream os;
     os << "# datenrettung-map 1\n";
@@ -148,13 +159,17 @@ void reportError(const Hooks& h, ReadStatus s, i64 off, i64 len) {
 
 }  // namespace
 
-PassResult copyPass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, const Hooks& hooks) {
+PassResult copyPass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, const Hooks& hooks, CopyState* state) {
     const i64 fine = cfg.fineSize;
+    CopyState local;
+    CopyState& st = state ? *state : local;
     for (const auto& range : missing.list()) {
         const i64 end = range.second;
         i64 off = alignDown(range.first, fine);
-        i64 skip = 0;
-        int errorsInRow = 0;
+        if (!state) {
+            st.skip = 0;
+            st.errorsInRow = 0;
+        }
         while (off < end) {
             if (!keepGoing(hooks)) return PassResult::Stopped;
             i64 len = std::min<i64>(cfg.blockSize, end - off);
@@ -163,20 +178,21 @@ PassResult copyPass(Reader& r, Writer& w, RangeMap& missing, const Config& cfg, 
             if (a.status == ReadStatus::DeviceLost) return PassResult::DeviceLost;
             if (a.status == ReadStatus::Ok) {
                 off += len;
-                errorsInRow = 0;
-                skip = 0;
+                st.errorsInRow = 0;
+                st.skip = 0;
                 continue;
             }
             reportError(hooks, a.status, off, len);
             off += len;  // dieser Block bleibt als "fehlt" in der Karte
-            ++errorsInRow;
-            if (a.status == ReadStatus::Timeout || errorsInRow >= 2) {
+            ++st.errorsInRow;
+            if (a.status == ReadStatus::Timeout || st.errorsInRow >= 2) {
                 // Defekte Zone: weiter springen, Sprungweite wächst
-                skip = (skip == 0) ? cfg.minSkip : std::min(skip * 2, cfg.maxSkip);
-                skip = std::max<i64>(fine, alignDown(skip, fine));
-                off += skip;
+                st.skip = (st.skip == 0) ? cfg.minSkip : std::min(st.skip * 2, cfg.maxSkip);
+                st.skip = std::max<i64>(fine, alignDown(st.skip, fine));
+                off += st.skip;
             }
         }
+        st.nextOffset = off;
     }
     return PassResult::Done;
 }

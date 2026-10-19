@@ -146,5 +146,7 @@ struct DriveInfo {
 std::vector<DriveInfo> ListDrives();
 
 std::wstring FormatBytes(rescue::i64 bytes);
+std::wstring Utf8ToWide(const std::string& s);
+std::string WideToUtf8(const std::wstring& w);
 
 }  // namespace winio

@@ -2,6 +2,8 @@
 // Alles wird selbst gezeichnet (Karten, Knöpfe, Kennzahlen, Blockkarte), damit das
 // Programm modern aussieht und trotzdem als einzelne .exe ohne Abhängigkeiten läuft.
 #include "rescue_job.h"
+#include "results_window.h"
+#include "fs/catalog.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -21,11 +23,12 @@ constexpr UINT WM_APP_LOG = WM_APP + 1;
 constexpr UINT WM_APP_STATS = WM_APP + 2;
 constexpr UINT WM_APP_FINISHED = WM_APP + 3;
 constexpr UINT WM_APP_AUTOPAUSE = WM_APP + 4;
+constexpr UINT WM_APP_CATALOG = WM_APP + 5;
 
 enum : int {
     ID_EDIT_SRC = 101, ID_BTN_SRC_DIR, ID_BTN_SRC_FILE, ID_BTN_SRC_DRIVE, ID_EDIT_DST, ID_BTN_DST_DIR,
     ID_EDIT_TIMEOUT, ID_EDIT_SKIP, ID_EDIT_RETRIES, ID_CHK_FINESTEP, ID_CHK_TIMESTAMPS,
-    ID_BTN_START, ID_BTN_PAUSE, ID_BTN_STOP, ID_BTN_OPEN_DST, ID_BTN_CLEAR_LOG, ID_EDIT_LOG, ID_BTN_ADMIN, ID_DASH,
+    ID_BTN_START, ID_BTN_PAUSE, ID_BTN_STOP, ID_BTN_OPEN_DST, ID_BTN_CLEAR_LOG, ID_EDIT_LOG, ID_BTN_ADMIN, ID_DASH, ID_BTN_FILES, ID_BTN_OPEN_IMAGE,
     ID_TIMER_FORCECLOSE = 900,
     ID_DRIVE_MENU_BASE = 1000,
 };
@@ -59,7 +62,9 @@ const COLORREF cBlockBad = Hex(0xE04B4B);
 // ------------------------------------------------------------------ Zustand
 
 HWND hMainWnd, hEditSrc, hEditDst, hEditTimeout, hEditSkip, hEditRetries, hChkFineStep, hChkTimestamps;
-HWND hBtnStart, hBtnPause, hBtnStop, hEditLog, hDash;
+HWND hBtnStart, hBtnPause, hBtnStop, hEditLog, hDash, hBtnFiles, hBtnOpenImage;
+std::shared_ptr<job::LiveState> g_live;
+bool g_treatAsDevice = false;  // Startoption --als-laufwerk (Datei wie Laufwerk sichern)
 std::vector<HWND> g_lockWhileRunning;
 HFONT hFontNormal, hFontBold, hFontCaption, hFontTitle, hFontBig, hFontMono, hFontSmall;
 HBRUSH hBrushCard;
@@ -74,7 +79,7 @@ std::vector<DriveInfo> g_drives;
 job::JobStats g_stats;
 bool g_haveStats = false;
 
-enum class BtnKind { Primary, Warning, Danger, Secondary, Link, HeaderGhost };
+enum class BtnKind { Primary, Warning, Danger, Secondary, Link, HeaderGhost, Accent };
 std::map<HWND, BtnKind> g_btnKind;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -294,6 +299,7 @@ void DrawButton(const DRAWITEMSTRUCT* di) {
     case BtnKind::Primary: fill = cGreen; border = cGreen; text = RGB(255, 255, 255); break;
     case BtnKind::Warning: fill = cAmber; border = cAmber; text = RGB(255, 255, 255); break;
     case BtnKind::Danger: fill = cRed; border = cRed; text = RGB(255, 255, 255); break;
+    case BtnKind::Accent: fill = cBlue; border = cBlue; text = RGB(255, 255, 255); break;
     case BtnKind::Secondary: fill = cCard; border = cBorder; text = cText; break;
     case BtnKind::Link: fill = cCard; border = cCard; text = cBlue; break;
     case BtnKind::HeaderGhost: fill = Hex(0x1F4266); border = Hex(0x3A5F86); text = RGB(255, 255, 255); break;
@@ -316,7 +322,9 @@ void DrawButton(const DRAWITEMSTRUCT* di) {
 
     wchar_t label[128] = {};
     GetWindowTextW(h, label, 128);
-    HFONT f = (kind == BtnKind::Primary || kind == BtnKind::Warning || kind == BtnKind::Danger) ? hFontBold : hFontNormal;
+    HFONT f = (kind == BtnKind::Primary || kind == BtnKind::Warning || kind == BtnKind::Danger || kind == BtnKind::Accent)
+                  ? hFontBold
+                  : hFontNormal;
     if (kind == BtnKind::Link || kind == BtnKind::HeaderGhost) f = hFontSmall;
     Text(dc, label, r, f, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
@@ -537,9 +545,6 @@ void PaintMain(HWND hwnd) {
     PaintField(dc, fSkip, hEditSkip);
     PaintField(dc, fRetries, hEditRetries);
 
-    // Hinweis rechts neben den Knöpfen
-    TextAt(dc, L"Erneut starten setzt eine abgebrochene Rettung fort.", 528, 330, 360, 18, hFontSmall, cMuted);
-    TextAt(dc, L"Fertige Dateien werden übersprungen, defekte nur nachgelesen.", 528, 346, 360, 18, hFontSmall, cMuted);
 
     // Karte: Protokoll
     LRect lc = LogCard(hwnd);
@@ -586,7 +591,7 @@ void StartRescue(HWND hwnd) {
     if (!warning.empty() &&
         MessageBoxW(hwnd, (warning + L"\n\nTrotzdem fortfahren?").c_str(), L"Achtung", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         return;
-    if (IsDevicePath(cfg.src) && !g_elevated) {
+    if (IsDevicePath(cfg.src) && !g_elevated && !g_treatAsDevice) {
         if (MessageBoxW(hwnd, L"Für das Sichern eines ganzen Laufwerks werden Administratorrechte benötigt.\n\n"
                               L"Programm jetzt als Administrator neu starten?",
                         kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
@@ -607,6 +612,17 @@ void StartRescue(HWND hwnd) {
     cb.log = [](const std::wstring& l) { PostOwned(WM_APP_LOG, new std::wstring(l)); };
     cb.stats = [](const job::JobStats& s) { PostOwned(WM_APP_STATS, new job::JobStats(s)); };
     cb.autoPaused = [](const std::wstring& m) { PostOwned(WM_APP_AUTOPAUSE, new std::wstring(m)); };
+    cb.catalogReady = [] {
+        if (hMainWnd) PostMessageW(hMainWnd, WM_APP_CATALOG, 0, 0);
+    };
+    cfg.treatAsDevice = g_treatAsDevice;
+    if (IsDevicePath(cfg.src) || cfg.treatAsDevice) {
+        // Laufwerk-Modus: Dateiliste wird live bereitgestellt
+        g_live = std::make_shared<job::LiveState>();
+        cfg.live = g_live;
+        EnableWindow(hBtnFiles, FALSE);
+        SetWindowTextW(hBtnFiles, L"Dateiliste wird gelesen …");
+    }
     if (g_worker.joinable()) g_worker.join();
     g_worker = std::thread([cfg, cb] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -712,6 +728,9 @@ void CreateUi(HWND hwnd) {
     hBtnStart = MakeButton(hwnd, L"Rettung starten", 16, 324, 220, 40, ID_BTN_START, BtnKind::Primary);
     hBtnPause = MakeButton(hwnd, L"Pause", 244, 324, 130, 40, ID_BTN_PAUSE, BtnKind::Warning);
     hBtnStop = MakeButton(hwnd, L"Abbrechen", 382, 324, 130, 40, ID_BTN_STOP, BtnKind::Danger);
+    hBtnFiles = MakeButton(hwnd, L"Gefundene Dateien", 528, 324, 200, 40, ID_BTN_FILES, BtnKind::Accent);
+    hBtnOpenImage = MakeButton(hwnd, L"Abbild öffnen …", 736, 324, 152, 40, ID_BTN_OPEN_IMAGE, BtnKind::Secondary);
+    EnableWindow(hBtnFiles, FALSE);
 
     // Dashboard
     WNDCLASSW dc = {};
@@ -832,6 +851,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         MessageBeep(MB_ICONWARNING);
         return 0;
     }
+    case WM_APP_CATALOG:
+        if (g_live) {
+            std::size_t files = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_live->mu);
+                if (g_live->catalog) files = g_live->catalog->fileCount();
+            }
+            std::wstring t = L"Gefundene Dateien (" + std::to_wstring(files) + L")";
+            SetWindowTextW(hBtnFiles, t.c_str());
+            EnableWindow(hBtnFiles, TRUE);
+            results::ShowLive(hwnd, g_live);  // sofort anzeigen – die Sicherung läuft weiter
+        }
+        return 0;
+
     case WM_APP_FINISHED:
         if (g_worker.joinable()) g_worker.join();
         g_running = false;
@@ -878,6 +911,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 CreateDirectoryW(d.c_str(), nullptr);
                 ShellExecuteW(hwnd, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
+        } else if (id == ID_BTN_FILES) {
+            if (g_live) results::ShowLive(hwnd, g_live);
+        } else if (id == ID_BTN_OPEN_IMAGE) {
+            std::wstring p = PickPath(hwnd, false);
+            if (!p.empty()) results::OpenImageFile(hwnd, p);
         } else if (id == ID_BTN_CLEAR_LOG) {
             SetWindowTextW(hEditLog, L"");
         } else if (id == ID_BTN_ADMIN) {
@@ -942,7 +980,13 @@ int RunCli(int argc, wchar_t** argv) {
     job::JobConfig cfg;
     cfg.src = argv[2];
     cfg.dst = argv[3];
-    if (argc > 4) cfg.timeoutMs = static_cast<DWORD>(_wtoi(argv[4]));
+    for (int i = 4; i < argc; ++i) {
+        std::wstring a = argv[i];
+        if (a == L"--als-laufwerk") cfg.treatAsDevice = true;  // Datei wie ein Laufwerk sichern (zum Testen)
+        else cfg.timeoutMs = static_cast<DWORD>(_wtoi(argv[i]));
+    }
+    if (cfg.timeoutMs < 200) cfg.timeoutMs = 1500;
+    cfg.live = std::make_shared<job::LiveState>();
     std::wstring warning, err = job::Validate(cfg, warning);
     if (!err.empty()) {
         wprintf(L"%ls\n", err.c_str());
@@ -967,6 +1011,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && std::wstring(argv[1]) == L"--cli") return RunCli(argc, argv);
+    if (argv && argc >= 4 && std::wstring(argv[1]) == L"--alle-wiederherstellen") {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        int n = results::RestoreAllCli(argv[2], argv[3], argc >= 5 && std::wstring(argv[4]) == L"--geloeschte");
+        return n < 0 ? 1 : 0;
+    }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX icex{sizeof(icex), ICC_STANDARD_CLASSES};
@@ -999,9 +1048,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     hMainWnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, kTitle, style, x, y, w, h, nullptr, nullptr, inst, nullptr);
     ShowWindow(hMainWnd, show);
     UpdateWindow(hMainWnd);
+    // Startoptionen: --abbild <datei> öffnet ein Abbild direkt, --als-laufwerk <datei> sichert eine Datei wie ein Laufwerk
+    if (argv && argc >= 3 && std::wstring(argv[1]) == L"--abbild") results::OpenImageFile(hMainWnd, argv[2]);
+    if (argv && argc >= 3 && std::wstring(argv[1]) == L"--als-laufwerk") {
+        g_treatAsDevice = true;
+        SetWindowTextW(hEditSrc, argv[2]);
+        if (argc >= 4) SetWindowTextW(hEditDst, argv[3]);
+    }
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
+        if (results::PreTranslate(&m)) continue;
         if (IsDialogMessageW(hMainWnd, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);

@@ -1,0 +1,176 @@
+// Tests der Dateisystem-Leser mit echten (kleinen) Datenträger-Abbildern aus tests/data.
+// Jede Testdatei enthält ein Prüfmuster: Byte i = (fnv1a(dateiname) + i*131) & 255.
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+
+#include "../src/fs/catalog.h"
+
+using namespace fsr;
+
+static int g_fail = 0;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        if (!(c)) {                                                      \
+            std::printf("FEHLER %s:%d: %s\n", __FILE__, __LINE__, #c);    \
+            ++g_fail;                                                    \
+        }                                                                \
+    } while (0)
+
+// Abbild im Speicher (Datei enthält nur die nicht-leeren 4-KB-Blöcke)
+class MemSource : public Source {
+public:
+    bool load(const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return false;
+        std::uint64_t size = 0;
+        in.read(reinterpret_cast<char*>(&size), 8);
+        data_.assign(size, 0);
+        std::uint64_t off;
+        while (in.read(reinterpret_cast<char*>(&off), 8)) {
+            if (off + 4096 > size) break;
+            in.read(reinterpret_cast<char*>(&data_[off]), 4096);
+        }
+        return true;
+    }
+    rescue::RangeMap bad;
+    i64 read(i64 off, void* buf, std::size_t len) override {
+        auto* b = static_cast<std::uint8_t*>(buf);
+        std::memset(b, 0, len);
+        i64 n = 0;
+        for (std::size_t i = 0; i < len; ++i) {
+            i64 p = off + static_cast<i64>(i);
+            if (p < 0 || p >= static_cast<i64>(data_.size())) {
+                ++n;
+                continue;
+            }
+            b[i] = data_[static_cast<std::size_t>(p)];
+        }
+        bad.forEachIn(off, off + static_cast<i64>(len), [&](i64 s, i64 e) {
+            std::memset(b + (s - off), 0, static_cast<std::size_t>(e - s));
+            n += e - s;
+        });
+        return n;
+    }
+    i64 size() const override { return static_cast<i64>(data_.size()); }
+
+private:
+    std::vector<std::uint8_t> data_;
+};
+
+static bool PatternOk(const Node& n, Source& src) {
+    std::uint32_t h = 2166136261u;
+    for (unsigned char c : n.name) h = (h ^ c) * 16777619u;
+    bool ok = true;
+    i64 total = 0;
+    i64 bad = ExtractNode(src, n, [&](i64 off, const void* d, std::size_t len) {
+        const auto* p = static_cast<const std::uint8_t*>(d);
+        for (std::size_t i = 0; i < len; ++i)
+            if (p[i] != static_cast<std::uint8_t>(h + static_cast<std::uint32_t>(off + static_cast<i64>(i)) * 131u)) ok = false;
+        total += static_cast<i64>(len);
+        return true;
+    });
+    return ok && bad == 0 && total == n.size;
+}
+
+static void TestImage(const std::string& dir, const char* file, const char* fsName) {
+    std::printf("-- %s\n", file);
+    MemSource src;
+    if (!src.load(dir + "/" + file)) {
+        std::printf("FEHLER: %s fehlt\n", file);
+        ++g_fail;
+        return;
+    }
+    Catalog cat;
+    CHECK(ScanDisk(src, cat, nullptr));
+    CHECK(cat.roots.size() == 1);
+    if (cat.roots.empty()) return;
+    CHECK(cat.nodes[static_cast<std::size_t>(cat.roots[0])].name.find(fsName) != std::string::npos);
+
+    const std::map<std::string, i64> expected = {
+        {"DCIM\\100CANON\\IMG_0001.JPG", 70000},
+        {"DCIM\\100CANON\\IMG_0002.JPG", 33333},
+        {"Urlaub Köln\\Tag 1\\Strand äöü ß – langer Name.jpg", 123457},
+        {"Dokumente\\notiz.txt", 100},
+        {"Dokumente\\leer.txt", 0},
+        {"a\\b\\c\\tief.pdf", 5000},
+        {"zerstueckelt.mov", 60000},
+        {"frag2.bin", 20000},
+    };
+    std::size_t found = 0;
+    bool deletedFound = false;
+    for (std::size_t i = 0; i < cat.nodes.size(); ++i) {
+        const Node& n = cat.nodes[i];
+        if (n.isDir() || (n.flags & NodeDetached)) continue;
+        std::string p = cat.path(static_cast<std::int32_t>(i));
+        p = p.substr(p.find('\\') + 1);  // ohne Partitionsnamen
+        if (n.flags & NodeDeleted) {
+            if (n.name.find("ELOESCHT.JPG") != std::string::npos) {
+                deletedFound = true;
+                // Name bei FAT nur mit LFN vollständig; Inhalt muss stimmen, wenn der Name stimmt
+                if (n.name == "GELOESCHT.JPG") CHECK(PatternOk(n, src));
+                CHECK(n.category == CatImage);
+            }
+            continue;
+        }
+        auto it = expected.find(p);
+        if (it == expected.end()) continue;
+        ++found;
+        CHECK(n.size == it->second);
+        if (!PatternOk(n, src)) {
+            std::printf("  Inhalt falsch: %s\n", p.c_str());
+            ++g_fail;
+        }
+    }
+    CHECK(found == expected.size());
+    CHECK(deletedFound);
+
+    // Defekter Bereich mitten in einer Datei -> genau diese Datei ist betroffen
+    for (const Node& n : cat.nodes) {
+        if (n.name == "Strand äöü ß – langer Name.jpg" && !n.extents.empty()) {
+            i64 at = n.extents[0].diskOffset + 4096;
+            src.bad.add(at, at + 512);
+            CHECK(BytesInRanges(n, src.bad) == 512);
+            CHECK(!PatternOk(n, src));
+            src.bad.clear();
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    std::string dir = argc > 1 ? argv[1] : "tests/data";
+    TestImage(dir, "exfat_mbr.blk", "exFAT");
+    TestImage(dir, "ntfs_gpt.blk", "NTFS");
+    TestImage(dir, "fat16.blk", "FAT16");
+    TestImage(dir, "fat32.blk", "FAT32");
+
+    // Kategorien
+    CHECK(CategoryFromName("Urlaub.JPG") == CatImage);
+    CHECK(CategoryFromName("film.mov") == CatVideo);
+    CHECK(CategoryFromName("brief.docx") == CatDocument);
+    CHECK(CategoryFromName("ohne_endung") == CatOther);
+    // Dateikopf-Prüfung und Namen
+    {
+        const std::uint8_t jpg[] = {0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10};
+        const std::uint8_t zero[16] = {};
+        const std::uint8_t mp4[] = {0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'};
+        CHECK(CheckHeader("a.JPG", jpg, sizeof jpg) == 1);
+        CHECK(CheckHeader("a.png", jpg, sizeof jpg) == 0);
+        CHECK(CheckHeader("a.jpg", zero, sizeof zero) == -2);
+        CHECK(CheckHeader("film.MOV", mp4, sizeof mp4) == 1);
+        CHECK(CheckHeader("x.unbekannt", jpg, sizeof jpg) == -1);
+        CHECK(SafeFileName("a:b?.txt") == "a_b_.txt");
+        CHECK(SafeFileName("CON.txt") == "_CON.txt");
+        CHECK(SafeFileName("ende. ") == "ende");
+    }
+    // LZNT1: unkomprimierter Block
+    {
+        std::uint8_t in[2 + 5] = {0x04, 0x30, 'H', 'a', 'l', 'l', 'o'};
+        std::uint8_t out[16] = {};
+        CHECK(Lznt1Decompress(in, sizeof in, out, sizeof out) == 5 && std::memcmp(out, "Hallo", 5) == 0);
+    }
+    if (g_fail == 0) std::printf("Alle Dateisystem-Tests bestanden.\n");
+    return g_fail ? 1 : 0;
+}

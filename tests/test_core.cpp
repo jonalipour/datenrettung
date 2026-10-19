@@ -191,7 +191,34 @@ static void testDeadDriveIsFast() {
     CHECK(m.totalBytes() == size);
 }
 
+static void testChunkedCopy() {
+    // abschnittsweise Kopieren mit erhaltenem Sprung-Zustand = gleiches Ergebnis wie am Stück
+    const i64 size = 48 * 1024 * 1024;
+    SimReader r(size);
+    std::set<i64> lost;
+    for (i64 s = 2000; s < 2600; ++s) { r.hang.insert(s); lost.insert(s); }
+    MemWriter w(size); RangeMap m; m.add(0, size);
+    CopyState st;
+    const i64 chunk = 4 * 1024 * 1024;
+    for (i64 a = 0; a < size;) {
+        RangeMap part = m.slice(a, a + chunk);
+        CHECK(copyPass(r, w, part, Config{}, Hooks{}, &st) == PassResult::Done);
+        m.assignRange(a, a + chunk, part);
+        a = std::max(a + chunk, st.nextOffset);
+    }
+    CHECK(trimPass(r, w, m, Config{}, Hooks{}) == PassResult::Done);
+    CHECK(scrapePass(r, w, m, Config{}, Hooks{}) == PassResult::Done);
+    verify(r, w, m, lost);
+    RangeMap x; x.add(0, 100); x.add(200, 300);
+    RangeMap sl = x.slice(50, 250);
+    CHECK(sl.totalBytes() == 100);
+    RangeMap repl; repl.add(60, 70);
+    x.assignRange(50, 250, repl);
+    CHECK(x.totalBytes() == 50 + 10 + 50);
+}
+
 int main() {
+    testChunkedCopy();
     testRangeMap();
     testCleanFile();
     testBadSectors();

@@ -3,13 +3,34 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "win_io.h"
 
+namespace fsr {
+struct Catalog;
+}
+
 namespace job {
+
+// Gemeinsamer Zustand zwischen laufender Laufwerks-Sicherung und Ergebnisfenster
+struct LiveState {
+    std::mutex mu;
+    std::shared_ptr<const fsr::Catalog> catalog;  // gefundene Dateien (nullptr = noch nicht eingelesen)
+    std::wstring imagePath;
+    rescue::i64 diskSize = 0;
+    rescue::RangeMap missing;      // noch nicht gesichert (Stand: letzte Aktualisierung)
+    rescue::RangeMap bad;          // in diesem Lauf als defekt erkannt
+    bool scanning = false;         // Verwaltungsdaten werden gerade gelesen
+    bool finished = false;         // Sicherung beendet (fertig oder abgebrochen)
+    bool complete = false;         // alle Durchgänge vollständig durchlaufen
+    std::vector<std::pair<rescue::i64, rescue::i64>> priority;  // vom Benutzer vorgezogene Bereiche
+    std::uint64_t version = 0;     // wird bei jeder Aktualisierung erhöht
+};
 
 struct JobConfig {
     std::wstring src;            // Ordner, Datei oder Laufwerk (\\.\PhysicalDrive1, \\.\E:)
@@ -19,6 +40,8 @@ struct JobConfig {
     int retries = 1;             // zusätzliche Durchgänge über die verbliebenen Fehlerstellen
     bool fineStep = true;        // Phase 2 (defekte Stellen in 4-KB-Schritten nacharbeiten)
     bool keepTimestamps = true;
+    std::shared_ptr<LiveState> live;  // nur Laufwerk-Modus: Dateiliste live bereitstellen
+    bool treatAsDevice = false;       // Quelle (Datei) wie ein ganzes Laufwerk sichern
 };
 
 // Zustand eines Blocks in der Blockkarte
@@ -52,6 +75,7 @@ struct JobCallbacks {
     std::function<void(const std::wstring&)> log;
     std::function<void(const JobStats&)> stats;
     std::function<void(const std::wstring&)> autoPaused;  // Laufwerk weg -> Pause
+    std::function<void()> catalogReady;                    // Dateiliste ist eingelesen
 };
 
 extern std::atomic<bool> g_paused;

@@ -75,6 +75,37 @@ Im Zielordner entstehen zusätzlich:
 | Wiederholungen | Zusätzliche Durchgänge über die verbliebenen Fehlerstellen in Phase 2. | 1 |
 | Nacharbeiten | Phase 2 ein/aus. Aus = nur schnelles Kopieren. | an |
 
+### Ganzes Laufwerk sichern – mit Dateiliste, Vorschau und Auswahl (empfohlen bei Defekten)
+
+Über **Laufwerk…** die defekte Festplatte, SD-Karte oder den USB-Stick wählen und starten.
+Das Programm arbeitet dann so:
+
+1. **Verwaltungsdaten zuerst:** Es liest gezielt die Ordner- und Dateiverwaltung des
+   Datenträgers (FAT32, exFAT, NTFS – auch mehrere Partitionen). Nach Sekunden bis wenigen
+   Minuten öffnet sich das Fenster **„Gefundene Dateien“** – während die Sicherung weiterläuft.
+2. **Alles kopieren:** Danach wird der Datenträger Sektor für Sektor in eine `.img`-Datei
+   gesichert (mit Überspringen, Nacharbeiten und Fortsetzen wie oben).
+3. **Auswählen und wiederherstellen:** Im Fenster „Gefundene Dateien“:
+   - Ordnerbaum wie im Explorer, Filter nach **Bilder, Videos, Dokumente, Musik, E-Mails,
+     Archive**, Suche nach Namen,
+   - **Zustand jeder Datei**: *Intakt*, *Wird gesichert …*, *Beschädigt (x KB fehlen)*,
+     *Gelöscht – gut erhalten*, *Gelöscht – überschrieben* – das Programm weiß genau, welche
+     Datei einen defekten Bereich berührt,
+   - **Vorschau** für Fotos (auch gedreht nach EXIF) und Textdateien, Prüfung ob der Dateikopf
+     zum Dateityp passt,
+   - Häkchen setzen (auch ganze Ordner) → **„Ausgewählte wiederherstellen …“**. Ordnerstruktur,
+     Dateinamen und Zeitstempel bleiben erhalten; gelöschte Dateien landen getrennt unter
+     „Gelöschte Dateien“. Ein *Wiederherstellungsbericht.txt* listet beschädigte Dateien.
+   - **„Zuerst sichern“**: ausgewählte Dateien werden sofort vorgezogen, statt zu warten,
+     bis die Kopie an ihrer Stelle angekommen ist – wichtig, wenn die Platte bald ganz ausfällt.
+
+Gelesen wird beim Wiederherstellen nur aus dem Abbild – die defekte Platte wird nicht erneut
+belastet. Gelöschte Dateien werden ebenfalls gefunden (bei NTFS und exFAT meist mit Namen und
+Ordner; bei FAT fehlt bei kurzen Namen der erste Buchstabe).
+
+**Abbild öffnen …** öffnet ein schon vorhandenes Abbild (auch von anderen Programmen, z. B. `.img`
+oder `.dd`) und zeigt dieselbe Dateiliste.
+
 ### Ganzes Laufwerk als Image (bei schweren Schäden)
 
 Ist das Dateisystem selbst beschädigt (Ordner leer/unlesbar, Laufwerk will formatiert
@@ -113,8 +144,11 @@ cmake --build build --config Release
 Die Tests für den Rettungs-Kern laufen auch unter Linux (`ctest --test-dir build`); sie
 simulieren eine Platte mit defekten, hängenden und „wackeligen“ Sektoren.
 
-Für Skripte gibt es einen Kommandozeilenmodus:
-`sector_rescue_gui.exe --cli <Quelle> <Ziel> [Timeout-ms]`
+Für Skripte gibt es Kommandozeilen-Optionen:
+
+- `sector_rescue_gui.exe --cli <Quelle> <Ziel> [Timeout-ms]` – Rettung ohne Oberfläche
+- `sector_rescue_gui.exe --abbild <datei.img>` – Abbild direkt im Fenster „Gefundene Dateien“ öffnen
+- `sector_rescue_gui.exe --alle-wiederherstellen <datei.img> <Zielordner> [--geloeschte]` – alle Dateien eines Abbilds wiederherstellen
 
 ### Aufbau
 
@@ -122,6 +156,9 @@ Für Skripte gibt es einen Kommandozeilenmodus:
 |---|---|
 | `src/rescue_core.*` | Rettungs-Algorithmus und Bereichskarte (plattformunabhängig, getestet) |
 | `src/win_io.*` | Windows: Lesen mit Timeout, Wachhund, Ordner auflisten, Laufwerksliste |
-| `src/rescue_job.*` | Ablauf: Ordner durchgehen, Phasen, Fortsetzen, Protokoll, Bericht |
-| `src/main_gui.cpp` | Oberfläche |
+| `src/rescue_job.*` | Ablauf: Ordner durchgehen, Phasen, Verwaltungsdaten zuerst, Vorrang, Bericht |
+| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien) |
+| `src/results_window.*` | Fenster „Gefundene Dateien“: Baum, Filter, Vorschau, Auswahl, Wiederherstellen |
+| `src/main_gui.cpp` | Hauptfenster |
 | `tests/test_core.cpp` | Tests mit simulierter defekter Platte |
+| `tests/test_fs.cpp`, `tests/data` | Tests der Dateisystem-Leser mit echten kleinen Datenträgern (`make_testdata.sh` erzeugt sie neu) |
