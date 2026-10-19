@@ -55,6 +55,18 @@ bool RangeMap::contains(i64 pos) const {
     return pos >= it->first && pos < it->second;
 }
 
+i64 RangeMap::bytesIn(i64 start, i64 end) const {
+    if (end <= start || m_.empty()) return 0;
+    auto it = m_.upper_bound(start);
+    if (it != m_.begin()) --it;
+    i64 total = 0;
+    for (; it != m_.end() && it->first < end; ++it) {
+        i64 s = std::max(start, it->first), e = std::min(end, it->second);
+        if (e > s) total += e - s;
+    }
+    return total;
+}
+
 std::string RangeMap::serialize(i64 size) const {
     std::ostringstream os;
     os << "# datenrettung-map 1\n";
@@ -123,7 +135,7 @@ Attempt readAndStore(Reader& r, Writer& w, RangeMap& missing, i64 off, i64 len, 
     i64 before = missing.totalBytes();
     missing.remove(off, off + valid);
     a.saved = before - missing.totalBytes();
-    if (hooks.progress) hooks.progress(a.saved, off + valid);
+    if (hooks.progress) hooks.progress(a.saved, off, valid);
     if (valid < len) a.status = ReadStatus::BadData;  // Rest dieses Blocks fehlt noch
     return a;
 }

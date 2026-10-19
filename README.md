@@ -50,6 +50,17 @@ Dafür liegt neben jeder unvollständigen Datei eine versteckte Datei `*.rettung
 2. **Ziel** wählen: ein Ordner auf einer **anderen, intakten** Platte.
 3. *Rettung starten*.
 
+Während der Rettung zeigt das Programm:
+
+- **Gesichert** – wie viel schon kopiert ist (beim Laufwerk-Modus: „X von Y GB“),
+- **Tempo** und **Restzeit** (geschätzt, Phase 1),
+- **Defekt** – wie viele Bytes bisher nicht lesbar waren (grün = keine Fehler),
+- die **Blockkarte**: jedes Kästchen ist ein Abschnitt des Datenträgers bzw. der Datei –
+  grün = gesichert, rot = defekt, grau = noch offen, blau = wird gerade gelesen.
+
+Im Laufwerk-Modus werden keine einzelnen Dateien gezählt: Es wird der ganze Datenträger
+Sektor für Sektor kopiert, die Dateien stecken danach im Image.
+
 Im Zielordner entstehen zusätzlich:
 
 - `rettungs_protokoll.txt` – alles, was passiert ist,

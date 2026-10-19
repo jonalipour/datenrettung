@@ -1,4 +1,6 @@
 // Oberfläche der Datenrettung (reines Win32, keine zusätzlichen Bibliotheken).
+// Alles wird selbst gezeichnet (Karten, Knöpfe, Kennzahlen, Blockkarte), damit das
+// Programm modern aussieht und trotzdem als einzelne .exe ohne Abhängigkeiten läuft.
 #include "rescue_job.h"
 
 #include <commctrl.h>
@@ -6,6 +8,7 @@
 #include <shobjidl.h>
 
 #include <cstdio>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,25 +25,165 @@ constexpr UINT WM_APP_AUTOPAUSE = WM_APP + 4;
 enum : int {
     ID_EDIT_SRC = 101, ID_BTN_SRC_DIR, ID_BTN_SRC_FILE, ID_BTN_SRC_DRIVE, ID_EDIT_DST, ID_BTN_DST_DIR,
     ID_EDIT_TIMEOUT, ID_EDIT_SKIP, ID_EDIT_RETRIES, ID_CHK_FINESTEP, ID_CHK_TIMESTAMPS,
-    ID_BTN_START, ID_BTN_PAUSE, ID_BTN_STOP, ID_BTN_OPEN_DST, ID_BTN_CLEAR_LOG, ID_PROGRESS, ID_LBL_STATUS, ID_EDIT_LOG,
+    ID_BTN_START, ID_BTN_PAUSE, ID_BTN_STOP, ID_BTN_OPEN_DST, ID_BTN_CLEAR_LOG, ID_EDIT_LOG, ID_BTN_ADMIN, ID_DASH,
     ID_TIMER_FORCECLOSE = 900,
     ID_DRIVE_MENU_BASE = 1000,
 };
 
 const wchar_t* kTitle = L"Datenrettung – Sektor-Rettung v3";
 
+// ------------------------------------------------------------------ Farben
+
+COLORREF Hex(unsigned v) { return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF); }
+
+const COLORREF cBg = Hex(0xF2F4F7);
+const COLORREF cHeader = Hex(0x14304D);
+const COLORREF cHeaderSub = Hex(0xA8BFD6);
+const COLORREF cCard = Hex(0xFFFFFF);
+const COLORREF cBorder = Hex(0xDCE2E9);
+const COLORREF cText = Hex(0x1C2733);
+const COLORREF cMuted = Hex(0x5E6E7F);
+const COLORREF cCaption = Hex(0x7B8895);
+const COLORREF cFocus = Hex(0x2F7DE1);
+const COLORREF cGreen = Hex(0x1E9E5A);
+const COLORREF cRed = Hex(0xD64545);
+const COLORREF cAmber = Hex(0xD98E04);
+const COLORREF cBlue = Hex(0x2F7DE1);
+const COLORREF cViolet = Hex(0x7C5CD6);
+const COLORREF cTrack = Hex(0xE4E9EF);
+const COLORREF cBlockPending = Hex(0xD9DFE6);
+const COLORREF cBlockOk = Hex(0x2DB36F);
+const COLORREF cBlockPartial = Hex(0xA6E0C0);
+const COLORREF cBlockBad = Hex(0xE04B4B);
+
+// ------------------------------------------------------------------ Zustand
+
 HWND hMainWnd, hEditSrc, hEditDst, hEditTimeout, hEditSkip, hEditRetries, hChkFineStep, hChkTimestamps;
-HWND hBtnStart, hBtnPause, hBtnStop, hProgress, hLblStatus, hEditLog;
-HWND hStatSpeed, hStatSaved, hStatTime, hStatOk, hStatDamaged, hStatMissing;
-HFONT hFontNormal, hFontBold, hFontMono;
+HWND hBtnStart, hBtnPause, hBtnStop, hEditLog, hDash;
+std::vector<HWND> g_lockWhileRunning;
+HFONT hFontNormal, hFontBold, hFontCaption, hFontTitle, hFontBig, hFontMono, hFontSmall;
+HBRUSH hBrushCard;
 int g_dpi = 96;
+HWND g_focusEdit = nullptr;
 
 std::thread g_worker;
 bool g_running = false;
 bool g_closeWhenDone = false;
+bool g_elevated = false;
 std::vector<DriveInfo> g_drives;
+job::JobStats g_stats;
+bool g_haveStats = false;
+
+enum class BtnKind { Primary, Warning, Danger, Secondary, Link, HeaderGhost };
+std::map<HWND, BtnKind> g_btnKind;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
+int Unscale(int v) { return MulDiv(v, 96, g_dpi); }
+
+// ------------------------------------------------------------------ Layout (logische Pixel bei 96 DPI)
+
+constexpr int kWidth = 920;
+struct LRect { int x, y, w, h; };
+const LRect rCardPaths{16, 80, 888, 132};
+const LRect rCardSettings{16, 224, 888, 88};
+const LRect rDash{16, 376, 888, 276};
+const int kLogTop = 664;
+
+const LRect fSrc{32, 110, 520, 30};
+const LRect fDst{32, 170, 520, 30};
+const LRect fTimeout{32, 256, 100, 30};
+const LRect fSkip{148, 256, 100, 30};
+const LRect fRetries{264, 256, 100, 30};
+
+RECT ToRect(const LRect& r) { return RECT{S(r.x), S(r.y), S(r.x + r.w), S(r.y + r.h)}; }
+
+LRect LogCard(HWND hwnd) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int h = std::max(90, Unscale(rc.bottom) - kLogTop - 16);
+    return LRect{16, kLogTop, 888, h};
+}
+
+// ------------------------------------------------------------------ Zeichen-Helfer
+
+void FillRect2(HDC dc, const RECT& r, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+void RoundBox(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+void Text(HDC dc, const std::wstring& s, RECT r, HFONT f, COLORREF c, UINT fmt = DT_LEFT | DT_TOP | DT_SINGLELINE) {
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, s.c_str(), -1, &r, fmt | DT_NOPREFIX);
+}
+
+void TextAt(HDC dc, const std::wstring& s, int x, int y, int w, int h, HFONT f, COLORREF c, UINT fmt = DT_LEFT | DT_TOP | DT_SINGLELINE) {
+    Text(dc, s, RECT{S(x), S(y), S(x + w), S(y + h)}, f, c, fmt);
+}
+
+// Doppelt gepuffertes Zeichnen gegen Flackern
+struct BufferedPaint {
+    HWND hwnd;
+    PAINTSTRUCT ps;
+    HDC wnd, dc;
+    HBITMAP bmp;
+    HGDIOBJ old;
+    RECT rc;
+    explicit BufferedPaint(HWND h) : hwnd(h) {
+        wnd = BeginPaint(h, &ps);
+        GetClientRect(h, &rc);
+        dc = CreateCompatibleDC(wnd);
+        bmp = CreateCompatibleBitmap(wnd, std::max(1L, rc.right), std::max(1L, rc.bottom));
+        old = SelectObject(dc, bmp);
+    }
+    ~BufferedPaint() {
+        BitBlt(wnd, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+    }
+};
+
+std::wstring Num(double v, int decimals) {
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%.*f", decimals, v);
+    std::wstring s = buf;
+    for (auto& ch : s)
+        if (ch == L'.') ch = L',';
+    return s;
+}
+
+std::wstring Duration(double sec) {
+    if (sec < 0) return L"–";
+    long long s = static_cast<long long>(sec + 0.5);
+    if (s < 60) return L"< 1 min";
+    long long h = s / 3600, m = (s % 3600) / 60;
+    if (h >= 48) return std::to_wstring(h / 24) + L" Tage";
+    if (h > 0) return std::to_wstring(h) + L" h " + std::to_wstring(m) + L" min";
+    return std::to_wstring(m) + L" min";
+}
+
+std::wstring Clock(ULONGLONG s) {
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%02llu:%02llu:%02llu", s / 3600, (s % 3600) / 60, s % 60);
+    return buf;
+}
+
+// ------------------------------------------------------------------ Allgemeine Helfer
 
 std::wstring GetText(HWND h) {
     int n = GetWindowTextLengthW(h);
@@ -112,11 +255,313 @@ void AppendLog(const std::wstring& line) {
     SendMessageW(hEditLog, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(s.c_str()));
 }
 
+// ------------------------------------------------------------------ Knöpfe (selbst gezeichnet, mit Hover)
+
+LRESULT CALLBACK ButtonSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_MOUSEMOVE && !GetPropW(h, L"hover")) {
+        SetPropW(h, L"hover", reinterpret_cast<HANDLE>(1));
+        TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+        InvalidateRect(h, nullptr, FALSE);
+    } else if (msg == WM_MOUSELEAVE) {
+        RemovePropW(h, L"hover");
+        InvalidateRect(h, nullptr, FALSE);
+    } else if (msg == WM_NCDESTROY) {
+        RemovePropW(h, L"hover");
+        RemoveWindowSubclass(h, ButtonSubclass, 1);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+COLORREF Darker(COLORREF c, int pct) {
+    return RGB(GetRValue(c) * (100 - pct) / 100, GetGValue(c) * (100 - pct) / 100, GetBValue(c) * (100 - pct) / 100);
+}
+
+void DrawButton(const DRAWITEMSTRUCT* di) {
+    HWND h = di->hwndItem;
+    BtnKind kind = g_btnKind.count(h) ? g_btnKind[h] : BtnKind::Secondary;
+    bool disabled = (di->itemState & ODS_DISABLED) != 0;
+    bool pressed = (di->itemState & ODS_SELECTED) != 0;
+    bool hover = GetPropW(h, L"hover") != nullptr;
+    RECT r = di->rcItem;
+    HDC dc = di->hDC;
+
+    COLORREF parentBg = (kind == BtnKind::HeaderGhost) ? cHeader : (kind == BtnKind::Link ? cCard : cBg);
+    FillRect2(dc, r, parentBg);
+
+    COLORREF fill = cCard, border = cBorder, text = cText;
+    switch (kind) {
+    case BtnKind::Primary: fill = cGreen; border = cGreen; text = RGB(255, 255, 255); break;
+    case BtnKind::Warning: fill = cAmber; border = cAmber; text = RGB(255, 255, 255); break;
+    case BtnKind::Danger: fill = cRed; border = cRed; text = RGB(255, 255, 255); break;
+    case BtnKind::Secondary: fill = cCard; border = cBorder; text = cText; break;
+    case BtnKind::Link: fill = cCard; border = cCard; text = cBlue; break;
+    case BtnKind::HeaderGhost: fill = Hex(0x1F4266); border = Hex(0x3A5F86); text = RGB(255, 255, 255); break;
+    }
+    if (disabled) {
+        fill = (kind == BtnKind::Link || kind == BtnKind::Secondary) ? cCard : Hex(0xE6EAEF);
+        border = (kind == BtnKind::Link) ? cCard : Hex(0xE0E5EB);
+        text = Hex(0xA7B1BC);
+    } else if (pressed) {
+        fill = (kind == BtnKind::Secondary || kind == BtnKind::Link) ? Hex(0xE9EEF4) : Darker(fill, 18);
+        if (kind != BtnKind::Secondary) border = fill;
+    } else if (hover) {
+        fill = (kind == BtnKind::Secondary || kind == BtnKind::Link) ? Hex(0xF2F6FA) : Darker(fill, 9);
+        if (kind == BtnKind::Secondary) border = Hex(0xB9C4D0);
+        else if (kind != BtnKind::Link) border = fill;
+    }
+    RECT box = r;
+    InflateRect(&box, -1, -1);
+    RoundBox(dc, box, S(8), fill, border);
+
+    wchar_t label[128] = {};
+    GetWindowTextW(h, label, 128);
+    HFONT f = (kind == BtnKind::Primary || kind == BtnKind::Warning || kind == BtnKind::Danger) ? hFontBold : hFontNormal;
+    if (kind == BtnKind::Link || kind == BtnKind::HeaderGhost) f = hFontSmall;
+    Text(dc, label, r, f, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// ------------------------------------------------------------------ Dashboard (Kennzahlen, Fortschritt, Blockkarte)
+
+void DrawTile(HDC dc, int x, int y, int w, int h, const std::wstring& caption, const std::wstring& big, COLORREF bigColor,
+              const std::wstring& sub, COLORREF accent) {
+    RoundBox(dc, RECT{S(x), S(y), S(x + w), S(y + h)}, S(10), Hex(0xF7F9FB), Hex(0xE6EBF0));
+    FillRect2(dc, RECT{S(x), S(y + 12), S(x) + S(3), S(y + h - 12)}, accent);  // farbiger Akzentstrich
+    TextAt(dc, caption, x + 14, y + 10, w - 20, 16, hFontCaption, cCaption);
+    TextAt(dc, big, x + 14, y + 26, w - 20, 30, hFontBig, bigColor, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    TextAt(dc, sub, x + 14, y + 56, w - 20, 18, hFontSmall, cMuted, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+void PaintDashboard(HWND hwnd) {
+    BufferedPaint bp(hwnd);
+    HDC dc = bp.dc;
+    FillRect2(dc, bp.rc, cBg);
+    RECT card = bp.rc;
+    card.right -= 1;
+    card.bottom -= 1;
+    RoundBox(dc, card, S(12), cCard, cBorder);
+
+    const job::JobStats& s = g_stats;
+    const bool active = g_haveStats;
+    const bool targetKnown = active && (s.phase > 0 || s.finished) && s.targetSize > 0 && !s.folderMode;
+
+    // ---- Kennzahlen
+    const int tileW = (888 - 32 - 3 * 12) / 4, tileY = 16, tileH = 80;
+    std::wstring big1 = L"–", sub1 = L"noch nicht gestartet";
+    if (active) {
+        if (targetKnown) {
+            big1 = FormatBytes(s.targetDone);
+            sub1 = L"von " + FormatBytes(s.targetSize) + L"  ·  " + Num(100.0 * s.targetDone / s.targetSize, 1) + L" %";
+        } else {
+            big1 = FormatBytes(s.savedBytes);
+            sub1 = std::to_wstring(s.okFiles) + L" Dateien vollständig";
+        }
+    }
+    DrawTile(dc, 16, tileY, tileW, tileH, L"GESICHERT", big1, cText, sub1, cGreen);
+
+    double speed = s.speedMBs;
+    if (active && s.finished && s.elapsedSec > 0) speed = s.savedBytes / (1024.0 * 1024.0) / s.elapsedSec;  // Durchschnitt
+    std::wstring big2 = active ? Num(speed, 1) + L" MB/s" : L"–";
+    std::wstring sub2 = active ? (s.finished ? L"Durchschnitt  ·  " : L"Laufzeit ") + Clock(s.elapsedSec) : L"Laufzeit –";
+    DrawTile(dc, 16 + (tileW + 12), tileY, tileW, tileH, L"TEMPO", big2, cText, sub2, cBlue);
+
+    std::wstring big3 = L"–", sub3 = L"wird beim Start geschätzt";
+    if (active) {
+        if (s.finished) {
+            big3 = L"Fertig";
+            sub3 = L"nach " + Clock(s.elapsedSec);
+        } else if (s.phase == 2) {
+            big3 = L"Nacharbeit";
+            sub3 = L"Phase 2: defekte Stellen";
+        } else if (s.etaSec >= 0) {
+            big3 = Duration(s.etaSec);
+            sub3 = L"Phase 1 von 2: Kopieren";
+        } else {
+            big3 = s.folderMode ? L"Läuft" : L"…";
+            sub3 = s.folderMode ? L"Ordner werden durchsucht" : L"Phase 1 von 2: Kopieren";
+        }
+    }
+    DrawTile(dc, 16 + 2 * (tileW + 12), tileY, tileW, tileH, L"RESTZEIT", big3, cText, sub3, cViolet);
+
+    rescue::i64 badBytes = targetKnown ? s.targetBad : s.missingBytes;
+    if (targetKnown && s.phase == 0) badBytes = std::max(badBytes, s.missingBytes);
+    std::wstring big4 = active ? FormatBytes(badBytes) : L"–";
+    COLORREF col4 = !active ? cText : (badBytes > 0 ? cRed : cGreen);
+    std::wstring sub4 = L"Lesefehler";
+    if (active) {
+        if (s.folderMode)
+            sub4 = std::to_wstring(s.damagedFiles) + L" beschädigt  ·  " + std::to_wstring(s.failedFiles) + L" unlesbar";
+        else
+            sub4 = badBytes > 0 ? (s.finished ? L"endgültig unlesbar" : L"wird nachgearbeitet") : L"keine Lesefehler";
+    }
+    DrawTile(dc, 16 + 3 * (tileW + 12), tileY, tileW, tileH, L"DEFEKT", big4, col4, sub4, cRed);
+
+    // ---- Status + Fortschrittsbalken
+    std::wstring status = active ? s.status : L"Bereit. Quelle und Ziel wählen, dann „Rettung starten“.";
+    TextAt(dc, status, 16, 108, 856, 18, hFontNormal, cText, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+    double frac = 0;
+    if (targetKnown) frac = static_cast<double>(s.targetDone) / s.targetSize;
+    else if (active) frac = s.filePermille / 1000.0;
+    if (active && s.finished && !g_running && s.missingBytes == 0 && !targetKnown) frac = 1.0;
+    frac = std::min(1.0, std::max(0.0, frac));
+    RECT track{S(16), S(130), S(16 + 856), S(130 + 22)};
+    RoundBox(dc, track, S(10), cTrack, cTrack);
+    COLORREF barCol = (s.phase == 2) ? cViolet : (s.finished ? cGreen : cBlue);
+    if (frac > 0) {
+        RECT fill = track;
+        fill.right = fill.left + std::max<LONG>(S(10), static_cast<LONG>((track.right - track.left) * frac));
+        RoundBox(dc, fill, S(10), barCol, barCol);
+    }
+    std::wstring pct = Num(frac * 100.0, 1) + L" %" + (active && !targetKnown && s.folderMode ? L"  (aktuelle Datei)" : L"");
+    Text(dc, pct, track, hFontBold, frac > 0.52 ? RGB(255, 255, 255) : cText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // ---- Blockkarte
+    TextAt(dc, L"BLOCKKARTE", 16, 166, 200, 16, hFontCaption, cCaption);
+    struct Legend {
+        COLORREF c;
+        const wchar_t* t;
+    } legend[] = {{cBlockOk, L"gesichert"}, {cBlockPartial, L"teilweise"}, {cBlockBad, L"defekt"},
+                  {cBlockPending, L"offen"}, {cBlue, L"aktuell"}};
+    int lx = 872;
+    for (int i = 4; i >= 0; --i) {
+        SIZE sz;
+        SelectObject(dc, hFontSmall);
+        GetTextExtentPoint32W(dc, legend[i].t, static_cast<int>(wcslen(legend[i].t)), &sz);
+        int tw = Unscale(sz.cx);
+        lx -= tw;
+        TextAt(dc, legend[i].t, lx, 165, tw + 4, 16, hFontSmall, cMuted);
+        lx -= 14;
+        FillRect2(dc, RECT{S(lx), S(169), S(lx + 9), S(178)}, legend[i].c);
+        lx -= 14;
+    }
+
+    RECT mapR{S(16), S(186), S(16 + 856), S(186 + 74)};
+    const auto& b = s.blocks;
+    if (b.empty()) {
+        RoundBox(dc, mapR, S(8), Hex(0xF7F9FB), Hex(0xE6EBF0));
+        Text(dc, active ? L"Die Blockkarte erscheint beim Sichern ganzer Laufwerke und bei großen Dateien."
+                        : L"Hier sieht man live, welche Bereiche gesichert sind und wo die Platte Fehler hat.",
+             mapR, hFontSmall, cCaption, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        const int cols = 120, rows = static_cast<int>((b.size() + cols - 1) / cols);
+        const double cw = static_cast<double>(mapR.right - mapR.left) / cols;
+        const double ch = static_cast<double>(mapR.bottom - mapR.top) / rows;
+        const int gap = std::max(1, S(1));
+        for (size_t i = 0; i < b.size(); ++i) {
+            int c = static_cast<int>(i % cols), r = static_cast<int>(i / cols);
+            RECT cell{mapR.left + static_cast<LONG>(c * cw), mapR.top + static_cast<LONG>(r * ch),
+                      mapR.left + static_cast<LONG>((c + 1) * cw) - gap, mapR.top + static_cast<LONG>((r + 1) * ch) - gap};
+            COLORREF col = cBlockPending;
+            switch (b[i]) {
+            case job::BlockOk: col = cBlockOk; break;
+            case job::BlockPartial: col = cBlockPartial; break;
+            case job::BlockBad: col = cBlockBad; break;
+            case job::BlockCurrent: col = cBlue; break;
+            default: break;
+            }
+            FillRect2(dc, cell, col);
+        }
+    }
+}
+
+LRESULT CALLBACK DashProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: PaintDashboard(h); return 0;
+    case WM_ERASEBKGND: return 1;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ------------------------------------------------------------------ Hauptfenster zeichnen
+
+void PaintField(HDC dc, const LRect& f, HWND edit) {
+    bool focus = (g_focusEdit == edit);
+    bool enabled = IsWindowEnabled(edit) != FALSE;
+    RECT r = ToRect(f);
+    RoundBox(dc, r, S(8), cCard, focus ? cFocus : (enabled ? Hex(0xC9D2DC) : Hex(0xE3E8ED)));
+    if (focus) {  // zweite Linie = kräftigerer Fokusrahmen
+        RECT in = r;
+        InflateRect(&in, -1, -1);
+        HPEN p = CreatePen(PS_SOLID, 1, cFocus);
+        HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, in.left, in.top, in.right, in.bottom, S(7), S(7));
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(p);
+    }
+}
+
+void PaintMain(HWND hwnd) {
+    BufferedPaint bp(hwnd);
+    HDC dc = bp.dc;
+    FillRect2(dc, bp.rc, cBg);
+
+    // Kopfzeile
+    FillRect2(dc, RECT{0, 0, bp.rc.right, S(64)}, cHeader);
+    // Logo: stilisierte Festplatte (Scheibe + Lesekopf)
+    RoundBox(dc, RECT{S(18), S(16), S(50), S(48)}, S(10), cGreen, cGreen);
+    {
+        HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255)), gb = CreateSolidBrush(cGreen);
+        HPEN np = static_cast<HPEN>(GetStockObject(NULL_PEN));
+        HGDIOBJ op = SelectObject(dc, np), ob = SelectObject(dc, wb);
+        Ellipse(dc, S(24), S(22), S(45), S(43));
+        SelectObject(dc, gb);
+        Ellipse(dc, S(31), S(29), S(38), S(36));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(wb);
+        DeleteObject(gb);
+    }
+    TextAt(dc, L"Datenrettung", 62, 11, 400, 26, hFontTitle, RGB(255, 255, 255));
+    TextAt(dc, L"Sektor-Rettung v3  ·  liest weiter, wo Windows hängen bleibt", 62, 37, 500, 18, hFontSmall, cHeaderSub);
+    if (g_elevated) {
+        FillRect2(dc, RECT{S(778), S(29), S(786), S(37)}, Hex(0x3DDC84));
+        TextAt(dc, L"Administrator", 792, 24, 110, 18, hFontSmall, cHeaderSub);
+    }
+
+    // Karte: Quelle & Ziel
+    RoundBox(dc, ToRect(rCardPaths), S(12), cCard, cBorder);
+    TextAt(dc, L"QUELLE  ·  defekter Datenträger, Ordner oder Datei (auch per Drag & Drop)", 32, 92, 760, 16, hFontCaption,
+           cCaption);
+    PaintField(dc, fSrc, hEditSrc);
+    TextAt(dc, L"ZIEL  ·  Ordner auf einem intakten Laufwerk", 32, 152, 520, 16, hFontCaption, cCaption);
+    PaintField(dc, fDst, hEditDst);
+
+    // Karte: Einstellungen
+    RoundBox(dc, ToRect(rCardSettings), S(12), cCard, cBorder);
+    TextAt(dc, L"TIMEOUT (MS)", 32, 238, 110, 16, hFontCaption, cCaption);
+    TextAt(dc, L"SPRUNGWEITE (KB)", 148, 238, 120, 16, hFontCaption, cCaption);
+    TextAt(dc, L"WIEDERHOLUNGEN", 264, 238, 120, 16, hFontCaption, cCaption);
+    PaintField(dc, fTimeout, hEditTimeout);
+    PaintField(dc, fSkip, hEditSkip);
+    PaintField(dc, fRetries, hEditRetries);
+
+    // Hinweis rechts neben den Knöpfen
+    TextAt(dc, L"Erneut starten setzt eine abgebrochene Rettung fort.", 528, 330, 360, 18, hFontSmall, cMuted);
+    TextAt(dc, L"Fertige Dateien werden übersprungen, defekte nur nachgelesen.", 528, 346, 360, 18, hFontSmall, cMuted);
+
+    // Karte: Protokoll
+    LRect lc = LogCard(hwnd);
+    RoundBox(dc, ToRect(lc), S(12), cCard, cBorder);
+    TextAt(dc, L"PROTOKOLL", lc.x + 16, lc.y + 13, 200, 16, hFontCaption, cCaption);
+}
+
+// ------------------------------------------------------------------ Steuerung
+
 void SetRunningUi(bool running) {
     EnableWindow(hBtnStart, !running);
     EnableWindow(hBtnPause, running);
     EnableWindow(hBtnStop, running);
     SetWindowTextW(hBtnPause, L"Pause");
+    g_btnKind[hBtnPause] = BtnKind::Warning;
+    for (HWND h : g_lockWhileRunning) EnableWindow(h, !running);
+    InvalidateRect(hMainWnd, nullptr, FALSE);
+}
+
+void SetStatusText(const std::wstring& s) {
+    g_stats.status = s;
+    InvalidateRect(hDash, nullptr, FALSE);
 }
 
 void StartRescue(HWND hwnd) {
@@ -141,7 +586,7 @@ void StartRescue(HWND hwnd) {
     if (!warning.empty() &&
         MessageBoxW(hwnd, (warning + L"\n\nTrotzdem fortfahren?").c_str(), L"Achtung", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         return;
-    if (IsDevicePath(cfg.src) && !IsElevated()) {
+    if (IsDevicePath(cfg.src) && !g_elevated) {
         if (MessageBoxW(hwnd, L"Für das Sichern eines ganzen Laufwerks werden Administratorrechte benötigt.\n\n"
                               L"Programm jetzt als Administrator neu starten?",
                         kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
@@ -152,8 +597,11 @@ void StartRescue(HWND hwnd) {
     job::g_paused = false;
     job::g_cancel = false;
     g_running = true;
+    g_stats = job::JobStats();
+    g_stats.status = L"Starte ...";
+    g_haveStats = true;
     SetRunningUi(true);
-    SendMessageW(hProgress, PBM_SETPOS, 0, 0);
+    InvalidateRect(hDash, nullptr, FALSE);
 
     job::JobCallbacks cb;
     cb.log = [](const std::wstring& l) { PostOwned(WM_APP_LOG, new std::wstring(l)); };
@@ -188,99 +636,150 @@ void ShowDriveMenu(HWND hwnd) {
     DestroyMenu(menu);
 }
 
-void UpdateStats(const job::JobStats& s) {
-    wchar_t buf[256];
-    swprintf(buf, 256, L"Tempo: %.1f MB/s", s.speedMBs);
-    SetWindowTextW(hStatSpeed, buf);
-    SetWindowTextW(hStatSaved, (L"Gelesen: " + FormatBytes(s.savedBytes)).c_str());
-    swprintf(buf, 256, L"Laufzeit: %02llu:%02llu:%02llu", s.elapsedSec / 3600, (s.elapsedSec % 3600) / 60, s.elapsedSec % 60);
-    SetWindowTextW(hStatTime, buf);
-    swprintf(buf, 256, L"Vollständig: %d Dateien", s.okFiles);
-    SetWindowTextW(hStatOk, buf);
-    swprintf(buf, 256, L"Beschädigt: %d  |  Unlesbar: %d", s.damagedFiles, s.failedFiles);
-    SetWindowTextW(hStatDamaged, buf);
-    SetWindowTextW(hStatMissing, (L"Fehlende Daten: " + FormatBytes(std::max<rescue::i64>(0, s.missingBytes))).c_str());
-    SetWindowTextW(hLblStatus, s.status.c_str());
-    SendMessageW(hProgress, PBM_SETPOS, static_cast<WPARAM>(s.filePermille), 0);
+// ------------------------------------------------------------------ Aufbau
+
+HWND MakeButton(HWND parent, const wchar_t* text, int x, int y, int w, int h, int id, BtnKind kind) {
+    HWND b = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, S(x), S(y), S(w), S(h),
+                             parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    g_btnKind[b] = kind;
+    SetWindowSubclass(b, ButtonSubclass, 1, 0);
+    return b;
 }
 
-HWND Ctrl(HWND parent, LPCWSTR cls, LPCWSTR text, DWORD style, int x, int y, int w, int h, int id, HFONT font, DWORD ex = 0) {
-    HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), parent,
+// Eingabefeld ohne eigenen Rahmen, mittig im gezeichneten Feld
+HWND MakeEdit(HWND parent, const LRect& f, const wchar_t* text, int id, DWORD extra = 0) {
+    int eh = 20;
+    HWND e = CreateWindowExW(0, L"EDIT", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extra, S(f.x + 10),
+                             S(f.y + (f.h - eh) / 2), S(f.w - 20), S(eh), parent,
                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : hFontNormal), TRUE);
+    SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(hFontNormal), TRUE);
+    return e;
+}
+
+HWND MakeCheck(HWND parent, const wchar_t* text, int x, int y, int w, int id) {
+    HWND c = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, S(x), S(y), S(w), S(22),
+                             parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(hFontNormal), TRUE);
+    SendMessageW(c, BM_SETCHECK, BST_CHECKED, 0);
     return c;
 }
 
+HFONT MakeFont(int px, int weight, const wchar_t* face = L"Segoe UI") {
+    return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+}
+
+void LayoutLog(HWND hwnd) {
+    LRect lc = LogCard(hwnd);
+    MoveWindow(hEditLog, S(lc.x + 16), S(lc.y + 38), S(lc.w - 24), S(lc.h - 46), TRUE);
+    MoveWindow(GetDlgItem(hwnd, ID_BTN_CLEAR_LOG), S(lc.x + lc.w - 16 - 96), S(lc.y + 8), S(96), S(26), TRUE);
+}
+
 void CreateUi(HWND hwnd) {
-    hFontNormal = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    hFontBold = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    hFontMono = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+    hFontNormal = MakeFont(14, FW_NORMAL);
+    hFontBold = MakeFont(14, FW_SEMIBOLD);
+    hFontSmall = MakeFont(12, FW_NORMAL);
+    hFontCaption = MakeFont(11, FW_BOLD);
+    hFontTitle = MakeFont(21, FW_SEMIBOLD);
+    hFontBig = MakeFont(24, FW_SEMIBOLD);
+    hFontMono = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    hBrushCard = CreateSolidBrush(cCard);
+    g_elevated = IsElevated();
 
-    Ctrl(hwnd, L"BUTTON", L" 1. Quelle und Ziel (Ordner/Datei auch per Drag && Drop) ", BS_GROUPBOX, 15, 10, 760, 132, 0, hFontBold);
-    Ctrl(hwnd, L"STATIC", L"Quelle (defekt):", 0, 30, 38, 110, 20, 0, nullptr);
-    hEditSrc = Ctrl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 145, 35, 315, 26, ID_EDIT_SRC, nullptr);
-    Ctrl(hwnd, L"BUTTON", L"Ordner...", BS_PUSHBUTTON | WS_TABSTOP, 470, 34, 85, 28, ID_BTN_SRC_DIR, nullptr);
-    Ctrl(hwnd, L"BUTTON", L"Datei...", BS_PUSHBUTTON | WS_TABSTOP, 560, 34, 80, 28, ID_BTN_SRC_FILE, nullptr);
-    Ctrl(hwnd, L"BUTTON", L"Laufwerk...", BS_PUSHBUTTON | WS_TABSTOP, 645, 34, 115, 28, ID_BTN_SRC_DRIVE, nullptr);
-    Ctrl(hwnd, L"STATIC", L"Ziel (intakt):", 0, 30, 75, 110, 20, 0, nullptr);
-    hEditDst = Ctrl(hwnd, L"EDIT", L"C:\\Rettung", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 145, 72, 495, 26, ID_EDIT_DST, nullptr);
-    Ctrl(hwnd, L"BUTTON", L"Ziel wählen...", BS_PUSHBUTTON | WS_TABSTOP, 645, 71, 115, 28, ID_BTN_DST_DIR, nullptr);
-    Ctrl(hwnd, L"STATIC",
-         L"Erneut starten setzt eine abgebrochene Rettung fort – fertige Dateien werden übersprungen, "
-         L"bei beschädigten nur die fehlenden Stellen neu gelesen.",
-         0, 30, 106, 735, 32, 0, nullptr);
+    if (!g_elevated) MakeButton(hwnd, L"Als Administrator starten", 712, 18, 176, 28, ID_BTN_ADMIN, BtnKind::HeaderGhost);
 
-    Ctrl(hwnd, L"BUTTON", L" 2. Einstellungen ", BS_GROUPBOX, 15, 150, 760, 95, 0, hFontBold);
-    Ctrl(hwnd, L"STATIC", L"Timeout (ms):", 0, 30, 178, 90, 20, 0, nullptr);
-    hEditTimeout = Ctrl(hwnd, L"EDIT", L"1500", WS_BORDER | ES_NUMBER | WS_TABSTOP, 120, 175, 60, 25, ID_EDIT_TIMEOUT, nullptr);
-    Ctrl(hwnd, L"STATIC", L"Sprungweite (KB):", 0, 200, 178, 115, 20, 0, nullptr);
-    hEditSkip = Ctrl(hwnd, L"EDIT", L"1024", WS_BORDER | ES_NUMBER | WS_TABSTOP, 315, 175, 65, 25, ID_EDIT_SKIP, nullptr);
-    Ctrl(hwnd, L"STATIC", L"Wiederholungen:", 0, 400, 178, 105, 20, 0, nullptr);
-    hEditRetries = Ctrl(hwnd, L"EDIT", L"1", WS_BORDER | ES_NUMBER | WS_TABSTOP, 505, 175, 40, 25, ID_EDIT_RETRIES, nullptr);
-    hChkFineStep = Ctrl(hwnd, L"BUTTON", L"Defekte Stellen danach in 4-KB-Schritten nacharbeiten (mehr Daten)",
-                        BS_AUTOCHECKBOX | WS_TABSTOP, 30, 212, 450, 22, ID_CHK_FINESTEP, nullptr);
-    SendMessageW(hChkFineStep, BM_SETCHECK, BST_CHECKED, 0);
-    hChkTimestamps = Ctrl(hwnd, L"BUTTON", L"Original-Zeitstempel behalten", BS_AUTOCHECKBOX | WS_TABSTOP, 500, 212, 260, 22,
-                          ID_CHK_TIMESTAMPS, nullptr);
-    SendMessageW(hChkTimestamps, BM_SETCHECK, BST_CHECKED, 0);
+    // Quelle & Ziel
+    hEditSrc = MakeEdit(hwnd, fSrc, L"", ID_EDIT_SRC);
+    HWND b1 = MakeButton(hwnd, L"Ordner…", 560, 110, 104, 30, ID_BTN_SRC_DIR, BtnKind::Secondary);
+    HWND b2 = MakeButton(hwnd, L"Datei…", 672, 110, 104, 30, ID_BTN_SRC_FILE, BtnKind::Secondary);
+    HWND b3 = MakeButton(hwnd, L"Laufwerk…", 784, 110, 104, 30, ID_BTN_SRC_DRIVE, BtnKind::Secondary);
+    hEditDst = MakeEdit(hwnd, fDst, L"C:\\Rettung", ID_EDIT_DST);
+    HWND b4 = MakeButton(hwnd, L"Ziel wählen…", 560, 170, 104, 30, ID_BTN_DST_DIR, BtnKind::Secondary);
+    MakeButton(hwnd, L"Zielordner öffnen", 672, 170, 216, 30, ID_BTN_OPEN_DST, BtnKind::Secondary);
 
-    Ctrl(hwnd, L"BUTTON", L" 3. Steuerung ", BS_GROUPBOX, 15, 255, 760, 145, 0, hFontBold);
-    hBtnStart = Ctrl(hwnd, L"BUTTON", L"Rettung starten", BS_DEFPUSHBUTTON | WS_TABSTOP, 30, 280, 165, 36, ID_BTN_START, hFontBold);
-    hBtnPause = Ctrl(hwnd, L"BUTTON", L"Pause", BS_PUSHBUTTON | WS_TABSTOP, 205, 280, 110, 36, ID_BTN_PAUSE, nullptr);
-    hBtnStop = Ctrl(hwnd, L"BUTTON", L"Abbrechen", BS_PUSHBUTTON | WS_TABSTOP, 325, 280, 110, 36, ID_BTN_STOP, nullptr);
-    Ctrl(hwnd, L"BUTTON", L"Zielordner öffnen", BS_PUSHBUTTON | WS_TABSTOP, 490, 280, 140, 36, ID_BTN_OPEN_DST, nullptr);
-    Ctrl(hwnd, L"BUTTON", L"Log leeren", BS_PUSHBUTTON | WS_TABSTOP, 640, 280, 120, 36, ID_BTN_CLEAR_LOG, nullptr);
-    SetRunningUi(false);
+    // Einstellungen
+    hEditTimeout = MakeEdit(hwnd, fTimeout, L"1500", ID_EDIT_TIMEOUT, ES_NUMBER);
+    hEditSkip = MakeEdit(hwnd, fSkip, L"1024", ID_EDIT_SKIP, ES_NUMBER);
+    hEditRetries = MakeEdit(hwnd, fRetries, L"1", ID_EDIT_RETRIES, ES_NUMBER);
+    hChkFineStep = MakeCheck(hwnd, L"Defekte Stellen danach in 4-KB-Schritten nacharbeiten (mehr Daten)", 400, 242, 480,
+                             ID_CHK_FINESTEP);
+    hChkTimestamps = MakeCheck(hwnd, L"Original-Zeitstempel behalten", 400, 268, 480, ID_CHK_TIMESTAMPS);
+    g_lockWhileRunning = {hEditSrc, hEditDst, hEditTimeout, hEditSkip, hEditRetries, hChkFineStep, hChkTimestamps,
+                          b1, b2, b3, b4};
 
-    hStatSpeed = Ctrl(hwnd, L"STATIC", L"Tempo: 0,0 MB/s", 0, 30, 330, 230, 20, 0, hFontBold);
-    hStatSaved = Ctrl(hwnd, L"STATIC", L"Gelesen: 0 Byte", 0, 270, 330, 230, 20, 0, hFontBold);
-    hStatTime = Ctrl(hwnd, L"STATIC", L"Laufzeit: 00:00:00", 0, 520, 330, 240, 20, 0, nullptr);
-    hStatOk = Ctrl(hwnd, L"STATIC", L"Vollständig: 0 Dateien", 0, 30, 360, 230, 20, 0, nullptr);
-    hStatDamaged = Ctrl(hwnd, L"STATIC", L"Beschädigt: 0  |  Unlesbar: 0", 0, 270, 360, 240, 20, 0, nullptr);
-    hStatMissing = Ctrl(hwnd, L"STATIC", L"Fehlende Daten: 0 Byte", 0, 520, 360, 240, 20, 0, hFontBold);
+    // Steuerung
+    hBtnStart = MakeButton(hwnd, L"Rettung starten", 16, 324, 220, 40, ID_BTN_START, BtnKind::Primary);
+    hBtnPause = MakeButton(hwnd, L"Pause", 244, 324, 130, 40, ID_BTN_PAUSE, BtnKind::Warning);
+    hBtnStop = MakeButton(hwnd, L"Abbrechen", 382, 324, 130, 40, ID_BTN_STOP, BtnKind::Danger);
 
-    hLblStatus = Ctrl(hwnd, L"STATIC", L"Bereit. Quelle wählen oder einen Ordner in dieses Fenster ziehen.", SS_ENDELLIPSIS, 15,
-                      410, 760, 20, ID_LBL_STATUS, nullptr);
-    hProgress = Ctrl(hwnd, PROGRESS_CLASSW, nullptr, PBS_SMOOTH, 15, 433, 760, 22, ID_PROGRESS, nullptr);
-    SendMessageW(hProgress, PBM_SETRANGE, 0, MAKELPARAM(0, 1000));
-    hEditLog = Ctrl(hwnd, L"EDIT", L"", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 15, 465, 760, 200,
-                    ID_EDIT_LOG, hFontMono, WS_EX_CLIENTEDGE);
+    // Dashboard
+    WNDCLASSW dc = {};
+    dc.lpfnWndProc = DashProc;
+    dc.hInstance = GetModuleHandleW(nullptr);
+    dc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    dc.lpszClassName = L"DatenrettungDashboard";
+    RegisterClassW(&dc);
+    hDash = CreateWindowExW(0, dc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, S(rDash.x), S(rDash.y), S(rDash.w), S(rDash.h),
+                            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_DASH)), dc.hInstance, nullptr);
+
+    // Protokoll
+    hEditLog = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+                               0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EDIT_LOG)),
+                               GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(hEditLog, WM_SETFONT, reinterpret_cast<WPARAM>(hFontMono), TRUE);
     SendMessageW(hEditLog, EM_SETLIMITTEXT, 0, 0);
+    MakeButton(hwnd, L"Log leeren", 0, 0, 96, 26, ID_BTN_CLEAR_LOG, BtnKind::Link);
+    LayoutLog(hwnd);
 
-    if (!IsElevated())
-        AppendLog(L"Hinweis: Ohne Administratorrechte sind geschützte Ordner und das Sichern ganzer Laufwerke nicht möglich "
-                  L"(Rechtsklick auf das Programm -> 'Als Administrator ausführen').");
+    SetRunningUi(false);
+    if (!g_elevated)
+        AppendLog(L"Hinweis: Ohne Administratorrechte sind geschützte Ordner und das Sichern ganzer Laufwerke nicht möglich.");
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE:
+        hMainWnd = hwnd;
         CreateUi(hwnd);
         DragAcceptFiles(hwnd, TRUE);
         return 0;
+
+    case WM_PAINT: PaintMain(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+
+    case WM_SIZE:
+        if (hEditLog) {
+            LayoutLog(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
+    case WM_GETMINMAXINFO: {
+        auto* mm = reinterpret_cast<MINMAXINFO*>(lParam);
+        RECT rc{0, 0, S(kWidth), S(kLogTop + 120)};
+        AdjustWindowRect(&rc, GetWindowLongW(hwnd, GWL_STYLE), FALSE);
+        mm->ptMinTrackSize.x = mm->ptMaxTrackSize.x = rc.right - rc.left;  // Breite fest, Höhe frei
+        mm->ptMinTrackSize.y = rc.bottom - rc.top;
+        return 0;
+    }
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetBkColor(dc, cCard);
+        SetTextColor(dc, IsWindowEnabled(reinterpret_cast<HWND>(lParam)) ? cText : cCaption);
+        return reinterpret_cast<LRESULT>(hBrushCard);
+    }
+
+    case WM_DRAWITEM: {
+        auto* di = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (di->CtlType == ODT_BUTTON) {
+            DrawButton(di);
+            return TRUE;
+        }
+        break;
+    }
 
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wParam);
@@ -290,7 +789,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DragQueryFileW(drop, 0, &p[0], n + 1);
             p.resize(n);
             SetWindowTextW(hEditSrc, p.c_str());
-            SetWindowTextW(hLblStatus, L"Quelle per Drag & Drop übernommen.");
+            SetStatusText(L"Quelle per Drag & Drop übernommen.");
         }
         DragFinish(drop);
         return 0;
@@ -304,14 +803,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_APP_STATS: {
         auto* s = reinterpret_cast<job::JobStats*>(lParam);
-        UpdateStats(*s);
+        // Zwischen den Phasen und am Ende die letzte Blockkarte stehen lassen
+        if (s->phase == 0 && s->blocks.empty() && !g_stats.blocks.empty() && !s->folderMode) {
+            s->blocks = g_stats.blocks;
+            s->targetSize = g_stats.targetSize;
+            s->targetDone = g_stats.targetDone;
+            s->targetBad = g_stats.targetBad;
+            s->targetName = g_stats.targetName;
+            s->deviceMode = g_stats.deviceMode;
+            for (auto& blk : s->blocks)
+                if (blk == job::BlockCurrent) blk = job::BlockOk;
+        }
+        g_stats = *s;
+        g_haveStats = true;
         delete s;
+        InvalidateRect(hDash, nullptr, FALSE);
         return 0;
     }
     case WM_APP_AUTOPAUSE: {
         auto* s = reinterpret_cast<std::wstring*>(lParam);
         SetWindowTextW(hBtnPause, L"Weiter");
-        SetWindowTextW(hLblStatus, s->c_str());
+        g_btnKind[hBtnPause] = BtnKind::Primary;
+        InvalidateRect(hBtnPause, nullptr, FALSE);
+        SetStatusText(*s);
         delete s;
         FLASHWINFO fi{sizeof(fi), hwnd, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
         FlashWindowEx(&fi);
@@ -337,10 +851,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_COMMAND: {
         int id = LOWORD(wParam);
+        int code = HIWORD(wParam);
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+            g_focusEdit = (code == EN_SETFOCUS) ? reinterpret_cast<HWND>(lParam) : nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (id >= ID_DRIVE_MENU_BASE && id < ID_DRIVE_MENU_BASE + static_cast<int>(g_drives.size())) {
             SetWindowTextW(hEditSrc, g_drives[static_cast<size_t>(id - ID_DRIVE_MENU_BASE)].path.c_str());
-            SetWindowTextW(hLblStatus, L"Image-Modus: Das ganze Laufwerk wird als .img-Datei in den Zielordner gesichert "
-                                       L"(benötigt so viel freien Platz, wie das Laufwerk groß ist).");
+            SetStatusText(L"Laufwerk-Modus: Der ganze Datenträger wird Sektor für Sektor als .img-Datei gesichert "
+                          L"(braucht so viel freien Platz, wie er groß ist).");
         } else if (id == ID_BTN_SRC_DIR && !g_running) {
             std::wstring p = PickPath(hwnd, true);
             if (!p.empty()) SetWindowTextW(hEditSrc, p.c_str());
@@ -360,19 +880,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
         } else if (id == ID_BTN_CLEAR_LOG) {
             SetWindowTextW(hEditLog, L"");
+        } else if (id == ID_BTN_ADMIN) {
+            if (!g_running) RestartAsAdmin(hwnd);
         } else if (id == ID_BTN_START && !g_running) {
             StartRescue(hwnd);
         } else if (id == ID_BTN_PAUSE && g_running) {
             bool nowPaused = !job::g_paused;
             job::g_paused = nowPaused;
             SetWindowTextW(hBtnPause, nowPaused ? L"Weiter" : L"Pause");
+            g_btnKind[hBtnPause] = nowPaused ? BtnKind::Primary : BtnKind::Warning;
+            InvalidateRect(hBtnPause, nullptr, FALSE);
             job::Log(nowPaused ? L"[PAUSE] durch Benutzer." : L"[WEITER] Vorgang wird fortgesetzt ...");
         } else if (id == ID_BTN_STOP && g_running) {
             job::g_cancel = true;
             job::g_paused = false;
             EnableWindow(hBtnPause, FALSE);
             EnableWindow(hBtnStop, FALSE);
-            SetWindowTextW(hLblStatus, L"Breche ab und speichere den Fortschritt ...");
+            SetStatusText(L"Breche ab und speichere den Fortschritt ...");
         }
         return 0;
     }
@@ -387,7 +911,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             job::g_paused = false;
             g_closeWhenDone = true;
             EnableWindow(hwnd, FALSE);
-            SetWindowTextW(hLblStatus, L"Beende – speichere Fortschritt ...");
+            SetStatusText(L"Beende – speichere Fortschritt ...");
             SetTimer(hwnd, ID_TIMER_FORCECLOSE, 20000, nullptr);
             return 0;
         }
@@ -397,9 +921,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         if (g_worker.joinable()) g_worker.detach();  // hängt im Treiber -> Prozess beendet ihn
         hMainWnd = nullptr;
-        DeleteObject(hFontNormal);
-        DeleteObject(hFontBold);
-        DeleteObject(hFontMono);
+        for (HFONT f : {hFontNormal, hFontBold, hFontSmall, hFontCaption, hFontTitle, hFontBig, hFontMono}) DeleteObject(f);
+        DeleteObject(hBrushCard);
         PostQuitMessage(0);
         return 0;
     }
@@ -446,7 +969,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (argv && argc >= 2 && std::wstring(argv[1]) == L"--cli") return RunCli(argc, argv);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    INITCOMMONCONTROLSEX icex{sizeof(icex), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icex{sizeof(icex), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icex);
 
     HDC dc = GetDC(nullptr);
@@ -458,17 +981,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = L"DatenrettungSektorRescue";
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_SHIELD);
     RegisterClassExW(&wc);
 
-    RECT rc{0, 0, S(790), S(680)};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    // Höhe an den Bildschirm anpassen (das Protokoll wird dann kleiner)
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX) | WS_CLIPCHILDREN;
+    RECT rc{0, 0, S(kWidth), S(kLogTop + 190)};
     AdjustWindowRect(&rc, style, FALSE);
-    hMainWnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, kTitle, style, CW_USEDEFAULT, CW_USEDEFAULT,
-                               rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
+    int w = rc.right - rc.left, h = std::min<int>(rc.bottom - rc.top, work.bottom - work.top);
+    int x = work.left + std::max<int>(0, ((work.right - work.left) - w) / 2);
+    int y = work.top + std::max<int>(0, ((work.bottom - work.top) - h) / 2);
+    hMainWnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, kTitle, style, x, y, w, h, nullptr, nullptr, inst, nullptr);
     ShowWindow(hMainWnd, show);
     UpdateWindow(hMainWnd);
 

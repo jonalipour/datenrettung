@@ -35,6 +35,7 @@ public:
     std::size_t count() const { return m_.size(); }
     std::vector<std::pair<i64, i64>> list() const;
     bool contains(i64 pos) const;
+    i64 bytesIn(i64 start, i64 end) const;  // wie viele Bytes von [start,end) in der Menge liegen
 
     // Textformat:
     //   # datenrettung-map 1
@@ -83,7 +84,8 @@ struct Hooks {
     // Wird regelmäßig aufgerufen. Blockiert bei Pause, liefert false bei Abbruch.
     std::function<bool()> checkpoint;
     // Neu gerettete Bytes und aktuelle Leseposition.
-    std::function<void(i64 recoveredBytes, i64 position)> progress;
+    // Neu gerettete Bytes und der gerade geschriebene Bereich [offset, offset+length).
+    std::function<void(i64 recoveredBytes, i64 offset, i64 length)> progress;
     // Ein Lesefehler ist aufgetreten.
     std::function<void(ReadStatus status, i64 offset, i64 length)> error;
 };

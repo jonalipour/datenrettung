@@ -3,7 +3,9 @@
 
 #include <atomic>
 #include <functional>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "win_io.h"
 
@@ -19,16 +21,31 @@ struct JobConfig {
     bool keepTimestamps = true;
 };
 
+// Zustand eines Blocks in der Blockkarte
+enum BlockState : std::uint8_t { BlockPending = 0, BlockOk = 1, BlockPartial = 2, BlockBad = 3, BlockCurrent = 4 };
+
 struct JobStats {
-    rescue::i64 savedBytes = 0;    // in diesem Lauf gerettet
+    rescue::i64 savedBytes = 0;    // in diesem Lauf gelesen und gesichert
     rescue::i64 missingBytes = 0;  // noch unlesbar (in beschädigten Dateien)
     int okFiles = 0;
     int damagedFiles = 0;
     int failedFiles = 0;           // gar nicht zu öffnen
     double speedMBs = 0;
     ULONGLONG elapsedSec = 0;
-    int filePermille = 0;          // Fortschritt der aktuellen Datei (0..1000)
+    int filePermille = 0;          // Fortschritt des aktuellen Ziels (0..1000)
     std::wstring status;
+
+    // Aktuelles Ziel (Laufwerk/Image oder Datei)
+    bool deviceMode = false;       // ganzes Laufwerk als Image
+    bool folderMode = false;       // Ordner dateiweise
+    int phase = 0;                 // 1 = Kopieren, 2 = Nacharbeiten, 0 = nichts aktiv
+    bool finished = false;
+    std::wstring targetName;
+    rescue::i64 targetSize = 0;
+    rescue::i64 targetDone = 0;    // davon schon gesichert (auch aus früheren Läufen)
+    rescue::i64 targetBad = 0;     // davon bisher als defekt erkannt
+    double etaSec = -1;            // geschätzte Restzeit (-1 = unbekannt)
+    std::vector<std::uint8_t> blocks;  // Blockkarte (BlockState), leer = keine Karte
 };
 
 struct JobCallbacks {

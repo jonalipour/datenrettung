@@ -109,6 +109,8 @@ static void testRangeMap() {
     CHECK(m.count() == 1 && m.totalBytes() == 30);
     m.remove(0, 15); m.remove(35, 50);
     CHECK(m.list().size() == 1 && m.list()[0].first == 15 && m.list()[0].second == 35);
+    m.add(50, 60);
+    CHECK(m.bytesIn(0, 100) == 30 && m.bytesIn(20, 55) == 20 && m.bytesIn(35, 50) == 0 && m.bytesIn(58, 70) == 2);
 
     RangeMap a; a.add(4096, 8192); a.add(1 << 20, (1 << 20) + 512);
     std::string txt = a.serialize(5000000);

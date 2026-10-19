@@ -211,7 +211,18 @@ private:
     std::wstring status_;
     ULONGLONG startTick_ = 0, lastUi_ = 0, speedTick_ = 0;
     i64 speedBase_ = 0;
+    double speedBps_ = -1;  // geglättete Geschwindigkeit in Byte/s
     bool fatal_ = false;
+    bool folderMode_ = false;
+
+    // aktuell bearbeitetes Ziel (für Blockkarte und Restzeit)
+    const RangeMap* curMap_ = nullptr;
+    RangeMap curBad_;
+    i64 curSize_ = 0, curPos_ = 0;
+    int curPhase_ = 0;
+    bool curDevice_ = false;
+    std::wstring curName_;
+    void fillTargetStats();
     bool sawSkippedReparse_ = false;
     int skippedLogged_ = 0;
 
@@ -227,13 +238,51 @@ void Runner::ui(bool force) {
     if (!force && now - lastUi_ < 250) return;
     lastUi_ = now;
     if (now - speedTick_ >= 1000) {
-        st_.speedMBs = (st_.savedBytes - speedBase_) / (1024.0 * 1024.0) / ((now - speedTick_) / 1000.0);
+        double bps = (st_.savedBytes - speedBase_) / ((now - speedTick_) / 1000.0);
+        speedBps_ = (speedBps_ < 0) ? bps : speedBps_ * 0.75 + bps * 0.25;  // glätten
         speedBase_ = st_.savedBytes;
         speedTick_ = now;
     }
+    st_.speedMBs = std::max(0.0, speedBps_) / (1024.0 * 1024.0);
     st_.elapsedSec = (now - startTick_) / 1000;
     st_.status = status_;
+    st_.folderMode = folderMode_;
+    fillTargetStats();
     if (cb_.stats) cb_.stats(st_);
+}
+
+void Runner::fillTargetStats() {
+    st_.phase = curMap_ ? curPhase_ : 0;
+    st_.deviceMode = curDevice_;
+    st_.blocks.clear();
+    if (!curMap_ || curSize_ <= 0) {
+        st_.etaSec = -1;
+        return;
+    }
+    st_.targetName = curName_;
+    st_.targetSize = curSize_;
+    i64 missing = curMap_->totalBytes();
+    st_.targetDone = curSize_ - missing;
+    st_.targetBad = curBad_.totalBytes();
+    // Restzeit: noch nicht versuchte Bytes / Tempo (nur in Phase 1 sinnvoll schätzbar)
+    i64 untried = std::max<i64>(0, missing - st_.targetBad);
+    st_.etaSec = (curPhase_ == 1 && speedBps_ > 64 * 1024 && (curDevice_ || !folderMode_)) ? untried / speedBps_ : -1;
+
+    // Blockkarte nur bei großen Zielen (sonst flackert sie bei jeder kleinen Datei)
+    if (curSize_ < (i64(32) << 20)) return;
+    const int cells = 1200;
+    st_.blocks.resize(cells);
+    for (int i = 0; i < cells; ++i) {
+        i64 a = curSize_ * i / cells, b = curSize_ * (i + 1) / cells;
+        if (b <= a) b = a + 1;
+        i64 miss = curMap_->bytesIn(a, b);
+        if (curBad_.bytesIn(a, b) > 0) st_.blocks[i] = BlockBad;
+        else if (miss == 0) st_.blocks[i] = BlockOk;
+        else if (miss < b - a) st_.blocks[i] = BlockPartial;
+        else st_.blocks[i] = BlockPending;
+    }
+    int cur = static_cast<int>(std::min<i64>(cells - 1, curPos_ * cells / curSize_));
+    if (curPos_ > 0 && curPos_ < curSize_ && st_.blocks[cur] != BlockBad) st_.blocks[cur] = BlockCurrent;
 }
 
 bool Runner::checkpoint() {
@@ -382,7 +431,9 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
         };
         rescue::Hooks hooks;
         hooks.checkpoint = [&] { return checkpoint(); };
-        hooks.progress = [&](i64 n, i64) {
+        hooks.progress = [&](i64 n, i64 off, i64 len) {
+            curPos_ = off + len;
+            curBad_.remove(off, off + len);
             st_.savedBytes += n;
             fileDone += n;
             if (phase == 2) st_.missingBytes -= n;
@@ -391,6 +442,8 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
             maybeSaveMap(false);
         };
         hooks.error = [&](ReadStatus s, i64 off, i64 len) {
+            curPos_ = off + len;
+            curBad_.add(off, std::min(off + len, size));
             mapDirty = true;
             maybeSaveMap(false);
             if (errorsLogged < 8) {
@@ -404,6 +457,23 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
         };
 
         st_.filePermille = static_cast<int>(fileDone * 1000 / size);
+        // Ziel für Anzeige merken (wird beim Verlassen wieder gelöscht)
+        struct TargetScope {
+            Runner* r;
+            ~TargetScope() {
+                // Endstand eines großen Ziels noch einmal anzeigen, dann abmelden
+                if (r->curSize_ >= (i64(32) << 20) || r->curDevice_ || !r->folderMode_) r->ui(true);
+                r->curMap_ = nullptr;
+            }
+        } targetScope{this};
+        curMap_ = &map;
+        curSize_ = size;
+        curPos_ = 0;
+        curPhase_ = phase;
+        curDevice_ = t.isDevice;
+        curName_ = shown;
+        curBad_.clear();
+        if (phase == 2) curBad_ = map;  // alles Offene ist in Phase 1 bereits gescheitert
         if (phase == 1) {
             status_ = L"Phase 1 – Kopieren: " + shown + L" (" + FormatBytes(size) + L")";
             if (!keepExisting && size >= (i64(100) << 20)) Log(L"Kopiere " + shown + L" (" + FormatBytes(size) + L")");
@@ -660,6 +730,8 @@ void Runner::run() {
 
     if (isDevice) {
         Log(L"Modus: ganzes Laufwerk als Image -> " + dstFile);
+        Log(L"Hinweis: Hier wird der Datenträger Sektor für Sektor kopiert – einzelne Dateien werden dabei nicht gezählt.");
+        Log(L"         Die Dateien stecken im Image und werden danach z.B. mit PhotoRec/TestDisk herausgeholt.");
         FileTask t;
         t.src = cfg_.src;
         t.dst = dstFile;
@@ -669,6 +741,7 @@ void Runner::run() {
         handle(t, o, map, 1);
     } else if (srcIsDir) {
         Log(L"Modus: Ordner/Laufwerk dateiweise retten");
+        folderMode_ = true;
         walkTree(srcRoot_, dstRoot_);
     } else {
         DirEntry info;
@@ -729,6 +802,7 @@ void Runner::run() {
     }
 
     st_.filePermille = stopped() ? st_.filePermille : 1000;
+    st_.finished = true;
     Log(L"================================================================");
     std::wstring summary = L"Vollständig: " + std::to_wstring(st_.okFiles) + L" | Teilweise: " +
                            std::to_wstring(damagedFinal_.size()) + L" | Nicht lesbar: " + std::to_wstring(failedFinal_.size()) +
