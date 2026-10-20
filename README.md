@@ -123,6 +123,24 @@ Ordner; bei FAT fehlt bei kurzen Namen der erste Buchstabe).
 **Abbild öffnen …** öffnet ein schon vorhandenes Abbild (auch von anderen Programmen, z. B. `.img`
 oder `.dd`) und zeigt dieselbe Dateiliste.
 
+### Keine Dateien gefunden? Diagnose und Tiefensuche
+
+Findet das Programm im Dateisystem keine Dateien (Karte formatiert, Verwaltungsdaten zerstört,
+unbekanntes Format), zeigt es eine **Diagnose**: Partitionstabelle, Bootsektoren und wie viel des
+Datenträgers nur leere Sektoren (Nullen/FF) enthält. Liefert eine Karte fast nur Nullen, gibt ihr
+Controller keine Daten mehr heraus – dann hilft keine Software, nur ein Labor.
+
+Die **Tiefensuche** (Knopf „Tiefensuche …“) durchsucht jeden Sektor nach Dateianfängen und
+bestimmt die Länge aus dem Dateiaufbau: JPEG, PNG, GIF, BMP, HEIC, CR2/CR3/TIFF, MP4/MOV/3GP,
+MKV/WEBM, AVI, MP3/M4A/WAV, PDF, DOCX/XLSX/PPTX/ODT/EPUB/ZIP, DOC/XLS/PPT/MSG, 7z. Namen und Ordner
+gehen dabei verloren; Fotos und Videos werden nach Aufnahmedatum benannt
+(„Foto 2024-07-01 15-30-12.jpg“). Stark zerstückelte Dateien kann keine Tiefensuche sicher
+zusammensetzen – bei Foto- und Video-Karten liegen die Dateien aber meist am Stück.
+
+**Hinweis zur Abbild-Datei:** Nicht per Doppelklick öffnen – Windows hält Festplatten-Abbilder
+für CD-Abbilder und meldet „beschädigt“, obwohl alles in Ordnung ist. Neue Abbilder heißen deshalb
+`.dd`. Zum Ansehen „Abbild öffnen …“ in diesem Programm verwenden.
+
 ### Ganzes Laufwerk als Image (bei schweren Schäden)
 
 Ist das Dateisystem selbst beschädigt (Ordner leer/unlesbar, Laufwerk will formatiert
@@ -174,7 +192,7 @@ Für Skripte gibt es Kommandozeilen-Optionen:
 | `src/rescue_core.*` | Rettungs-Algorithmus und Bereichskarte (plattformunabhängig, getestet) |
 | `src/win_io.*` | Windows: Lesen mit Timeout, Wachhund, Ordner auflisten, Laufwerksliste |
 | `src/rescue_job.*` | Ablauf: Ordner durchgehen, Phasen, Verwaltungsdaten zuerst, Vorrang, Bericht |
-| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien) |
+| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien), Tiefensuche und Diagnose (`carve.cpp`) |
 | `src/results_window.*` | Fenster „Gefundene Dateien“: Baum, Filter, Vorschau, Auswahl, Wiederherstellen |
 | `src/main_gui.cpp` | Hauptfenster |
 | `tests/test_core.cpp` | Tests mit simulierter defekter Platte |

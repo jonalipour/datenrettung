@@ -65,6 +65,17 @@ int main(int argc, char** argv) {
     for (auto& n : cat.notes) std::printf("# %s\n", n.c_str());
 
     std::string mode = argv[2];
+    if (mode == "carve") {
+        CarveDisk(src, missing.empty() ? nullptr : &missing, cat, nullptr);
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < cat.nodes.size(); ++i)
+            if (!cat.nodes[i].isDir() && cat.path(static_cast<std::int32_t>(i)).rfind("Tiefensuche", 0) == 0) {
+                ++n;
+                if (n <= 40) std::printf("%s\t%lld\n", cat.path(static_cast<std::int32_t>(i)).c_str(), (long long)cat.nodes[i].size);
+            }
+        std::printf("# Tiefensuche: %zu Funde\n", n);
+        return 0;
+    }
     if (mode == "list") {
         for (std::size_t i = 0; i < cat.nodes.size(); ++i) {
             const Node& n = cat.nodes[i];

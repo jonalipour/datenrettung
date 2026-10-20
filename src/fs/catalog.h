@@ -127,6 +127,15 @@ using ScanProgress = std::function<bool(const std::string& status, std::size_t f
 // Rückgabe false nur bei Abbruch.
 bool ScanDisk(Source& disk, Catalog& out, const ScanProgress& progress);
 
+// Tiefensuche: durchsucht den ganzen Datenträger nach Dateianfängen (JPEG, PNG, MP4/MOV,
+// PDF, Office, MP3, ...) und hängt die Funde unter "Tiefensuche" an. Bereiche in 'missing'
+// werden übersprungen. progress(erledigt, gesamt, funde) -> false = abbrechen.
+bool CarveDisk(Source& disk, const rescue::RangeMap* missing, Catalog& cat,
+               const std::function<bool(i64 done, i64 total, std::size_t found)>& progress);
+
+// Diagnose in Klartext: Partitionstabelle, Bootsektoren, Anteil leerer/unlesbarer Bereiche.
+std::vector<std::string> DiagnoseDisk(Source& disk, const rescue::RangeMap* missing);
+
 // Liest die Daten einer Datei. write(dateiOffset, daten, länge) -> false = Abbruch.
 // Rückgabe: Anzahl unlesbarer Bytes (mit Nullen gefüllt), -1 bei Abbruch.
 i64 ExtractNode(Source& disk, const Node& n, const std::function<bool(i64, const void*, std::size_t)>& write);

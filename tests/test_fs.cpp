@@ -139,12 +139,63 @@ static void TestImage(const std::string& dir, const char* file, const char* fsNa
     }
 }
 
+static void TestCarve(const std::string& dir) {
+    std::printf("-- Tiefensuche (carve.blk)\n");
+    MemSource src;
+    if (!src.load(dir + "/carve.blk")) {
+        std::printf("FEHLER: carve.blk fehlt\n");
+        ++g_fail;
+        return;
+    }
+    Catalog cat;
+    CHECK(ScanDisk(src, cat, nullptr));
+    CHECK(cat.fileCount() == 0);
+    bool diag = false;
+    for (auto& n : cat.notes)
+        if (n.find("Stichprobe") != std::string::npos) diag = true;
+    CHECK(diag);  // ohne Dateisystem gibt es eine Diagnose
+    CHECK(CarveDisk(src, nullptr, cat, nullptr));
+    std::ifstream ex(dir + "/carve_expected.txt");
+    std::string ext;
+    long long size;
+    std::string hash;
+    int expected = 0, matched = 0;
+    bool exifName = false;
+    while (ex >> ext >> size >> hash) {
+        ++expected;
+        bool ok = false;
+        for (const Node& n : cat.nodes) {
+            if (n.isDir() || n.size != size) continue;
+            std::uint64_t h = 0xcbf29ce484222325ULL;
+            ExtractNode(src, n, [&](i64, const void* d, std::size_t len) {
+                const auto* p = static_cast<const std::uint8_t*>(d);
+                for (std::size_t i = 0; i < len; ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+                return true;
+            });
+            char hx[17];
+            std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(h));
+            if (hash == hx) {
+                ok = true;
+                if (n.name.find("2024-07-01 15-30-12") != std::string::npos) exifName = true;
+            }
+        }
+        if (ok) ++matched;
+        else std::printf("  nicht gefunden: %s (%lld Byte)\n", ext.c_str(), size);
+    }
+    CHECK(expected == 11 && matched == expected);
+    CHECK(exifName);  // Foto nach Aufnahmedatum benannt
+    std::size_t files = cat.fileCount();
+    if (files != static_cast<std::size_t>(expected)) std::printf("  Hinweis: %zu Funde statt %d\n", files, expected);
+    CHECK(files == static_cast<std::size_t>(expected));
+}
+
 int main(int argc, char** argv) {
     std::string dir = argc > 1 ? argv[1] : "tests/data";
     TestImage(dir, "exfat_mbr.blk", "exFAT");
     TestImage(dir, "ntfs_gpt.blk", "NTFS");
     TestImage(dir, "fat16.blk", "FAT16");
     TestImage(dir, "fat32.blk", "FAT32");
+    TestCarve(dir);
 
     // Kategorien
     CHECK(CategoryFromName("Urlaub.JPG") == CatImage);

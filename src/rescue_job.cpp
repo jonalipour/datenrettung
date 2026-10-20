@@ -928,8 +928,12 @@ void Runner::run() {
             std::wstring name;
             if (isDevice) {
                 std::wstring dev = IsDevicePath(cfg_.src) ? cfg_.src.substr(4) : FileNameOf(cfg_.src);  // hinter "\\.\"
-                if (dev.size() == 2 && dev[1] == L':') name = std::wstring(L"Partition_") + dev[0] + L".img";
-                else name = IsDevicePath(cfg_.src) ? dev + L".img" : dev;
+                // Endung .dd statt .img: Windows hält .img beim Doppelklick für ein CD-Abbild und meldet "beschädigt".
+                // Ein schon vorhandenes .img (frühere Version) wird weiterverwendet.
+                std::wstring base = (dev.size() == 2 && dev[1] == L':') ? std::wstring(L"Partition_") + dev[0] : dev;
+                if (!IsDevicePath(cfg_.src)) name = dev;
+                else if (FileExists(JoinPath(dstRoot_, base + L".img"))) name = base + L".img";
+                else name = base + L".dd";
             } else {
                 name = FileNameOf(srcRoot_);
             }
@@ -954,6 +958,8 @@ void Runner::run() {
         Log(L"Hinweis: Ohne Administratorrechte können geschützte Ordner (z.B. andere Benutzerprofile) evtl. nicht gelesen werden.");
 
     if (isDevice) {
+        Log(L"Hinweis: Die Abbild-Datei nicht per Doppelklick öffnen (Windows hält sie für eine CD und meldet "
+            L"„beschädigt“). Zum Ansehen: „Abbild öffnen …“ in diesem Programm.");
         if (cfg_.exploreOnly) {
             Log(L"Modus: Laufwerk durchsuchen (Explorer). Zwischenspeicher: " + dstFile);
             Log(L"Es werden nur die Verwaltungsdaten und die ausgewählten Dateien gelesen – nicht der ganze Datenträger.");

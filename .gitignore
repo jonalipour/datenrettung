@@ -5,3 +5,6 @@ out/
 *.obj
 *.user
 CMakeSettings.json
+*.img
+*.dd
+fz.img

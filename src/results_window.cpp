@@ -37,12 +37,14 @@ constexpr UINT WM_SCAN_PROGRESS = WM_APP + 40;
 constexpr UINT WM_SCAN_DONE = WM_APP + 41;
 constexpr UINT WM_RESTORE_PROGRESS = WM_APP + 42;
 constexpr UINT WM_RESTORE_DONE = WM_APP + 43;
+constexpr UINT WM_DEEP_PROGRESS = WM_APP + 44;
+constexpr UINT WM_DEEP_DONE = WM_APP + 45;
 
 enum : int {
     ID_TREE = 2001, ID_LIST, ID_SEARCH, ID_PREVIEW, ID_PREVIEW_TEXT,
     ID_CHIP_ALL = 2100,  // + Kategorie
     ID_TOGGLE_DELETED = 2120, ID_TOGGLE_INTACT, ID_TOGGLE_EXISTING,
-    ID_SEL_ALL = 2130, ID_SEL_NONE, ID_PRIORITY, ID_RESTORE, ID_CANCEL_RESTORE,
+    ID_SEL_ALL = 2130, ID_SEL_NONE, ID_PRIORITY, ID_RESTORE, ID_CANCEL_RESTORE, ID_DEEPSCAN,
     ID_TIMER_REFRESH = 1, ID_TIMER_PREVIEW, ID_TIMER_SEARCH,
 };
 
@@ -77,7 +79,7 @@ struct Session {
 struct Ui {
     HWND hwnd = nullptr, tree = nullptr, list = nullptr, search = nullptr, preview = nullptr, previewText = nullptr;
     HWND chips[fsr::CatCount + 1] = {};
-    HWND toggleDeleted = nullptr, toggleIntact = nullptr, toggleExisting = nullptr, selAll = nullptr, selNone = nullptr, priority = nullptr,
+    HWND toggleDeleted = nullptr, toggleIntact = nullptr, toggleExisting = nullptr, deepScan = nullptr, selAll = nullptr, selNone = nullptr, priority = nullptr,
          restore = nullptr, cancel = nullptr;
     HFONT fNormal = nullptr, fBold = nullptr, fSmall = nullptr, fTitle = nullptr, fCaption = nullptr;
     HBRUSH brCard = nullptr;
@@ -102,6 +104,11 @@ struct Ui {
     bool scanning = false;
     bool imageOnly = false;   // Abbild geöffnet (keine laufende Sicherung)
     bool closing = false;
+    bool diagShown = false;            // Diagnose bei leerem Ergebnis schon gezeigt
+    std::thread deepWorker;
+    std::atomic<bool> deepCancel{false};
+    bool deepRunning = false;
+    std::wstring deepStatus;
     RECT searchBox{};
 
     // Vorschau
@@ -914,7 +921,12 @@ void PaintPreview(HWND h) {
     Box(dc, card, S(12), cCard, cBorder);
     int x = S(16), w = rc.right - S(32);
     Txt(dc, L"VORSCHAU", RECT{x, S(12), x + w, S(28)}, g->fCaption, cCaption);
-    if (g->previewNode < 0 || !g->s.cat) {
+    if (g->s.cat && g->s.totalFiles == 0 && !g->s.cat->notes.empty() && g->previewNode < 0) {
+        std::wstring t = L"Keine Dateien gefunden. Diagnose:\r\n\r\n";
+        for (const auto& n : g->s.cat->notes) t += L"• " + W(n) + L"\r\n";
+        t += L"\r\nTipp: „Tiefensuche …“ (unten) sucht Fotos, Videos und Dokumente anhand ihres Inhalts.";
+        Txt(dc, t, RECT{x, S(40), x + w, rc.bottom - S(10)}, g->fSmall, cText, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    } else if (g->previewNode < 0 || !g->s.cat) {
         Txt(dc, L"Eine Datei anklicken, um sie hier zu sehen.", RECT{x, S(40), x + w, S(120)}, g->fSmall, cMuted,
             DT_LEFT | DT_TOP | DT_WORDBREAK);
     } else {
@@ -1269,6 +1281,106 @@ void StartRestore() {
     g->worker = std::thread(RestoreThread, hwnd, job, &g->cancelRestore);
 }
 
+// ------------------------------------------------------------------ Tiefensuche
+
+void UpdateHeader();
+
+void StartDeepScan() {
+    if (!g->s.cat || g->deepRunning) return;
+    if (g->s.explore && !g->s.finished) {
+        MessageBoxW(g->hwnd,
+                    L"Für die Tiefensuche muss der ganze Datenträger gelesen werden.\n\n"
+                    L"Bitte im Hauptfenster „Beenden“ klicken und danach „Komplett sichern“ mit demselben Ziel starten – "
+                    L"bereits Gelesenes wird übernommen. Danach hier „Tiefensuche“ wählen.",
+                    L"Tiefensuche", MB_ICONINFORMATION);
+        return;
+    }
+    if (g->s.live && !g->s.finished &&
+        MessageBoxW(g->hwnd,
+                    L"Die Sicherung läuft noch – durchsucht werden nur die bereits gesicherten Bereiche.\n"
+                    L"Am meisten findet die Tiefensuche, wenn die Sicherung fertig ist.\n\nTrotzdem jetzt starten?",
+                    L"Tiefensuche", MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    auto cat = std::make_shared<fsr::Catalog>(*g->s.cat);
+    // frühere Tiefensuche-Ergebnisse nicht doppelt anlegen
+    auto missing = std::make_shared<rescue::RangeMap>(g->s.missing);
+    std::wstring image = g->s.image;
+    i64 size = g->s.diskSize;
+    HWND hwnd = g->hwnd;
+    g->deepCancel = false;
+    g->deepRunning = true;
+    g->deepStatus = L"Tiefensuche startet …";
+    SetWindowTextW(g->deepScan, L"Tiefensuche abbrechen");
+    if (g->deepWorker.joinable()) g->deepWorker.join();
+    std::atomic<bool>* cancel = &g->deepCancel;
+    g->deepWorker = std::thread([hwnd, cat, missing, image, size, cancel] {
+        fsr::FileSource src;
+        bool ok = src.open(image);
+        if (ok) {
+            src.setMissing(missing.get());
+            if (size > 0) src.setSize(size);
+            ULONGLONG last = 0;
+            ok = fsr::CarveDisk(src, missing.get(), *cat, [&](i64 done, i64 total, std::size_t found) {
+                ULONGLONG now = GetTickCount64();
+                if (now - last > 300) {
+                    last = now;
+                    int pct = total > 0 ? static_cast<int>(done * 100 / total) : 0;
+                    auto* t = new std::wstring(L"Tiefensuche: " + std::to_wstring(pct) + L" % durchsucht – " + FmtNum(found) +
+                                               L" Dateien gefunden");
+                    if (!PostMessageW(hwnd, WM_DEEP_PROGRESS, 0, reinterpret_cast<LPARAM>(t))) delete t;
+                }
+                return !*cancel;
+            });
+        }
+        auto* res = new std::shared_ptr<fsr::Catalog>(ok ? cat : nullptr);
+        if (!PostMessageW(hwnd, WM_DEEP_DONE, 0, reinterpret_cast<LPARAM>(res))) delete res;
+    });
+    Layout l = Compute(hwnd);
+    InvalidateRect(hwnd, &l.header, FALSE);
+}
+
+void ApplyDeepResult(std::shared_ptr<fsr::Catalog> cat) {
+    Session& s = g->s;
+    std::size_t before = s.totalFiles;
+    {
+        std::lock_guard<std::mutex> lock(s.live->mu);
+        s.live->catalog = cat;
+        ++s.live->version;
+        s.version = s.live->version;
+    }
+    s.cat = cat;
+    s.sel.resize(cat->nodes.size(), 0);
+    s.hdr.resize(cat->nodes.size(), 99);
+    ComputeCounts();
+    UpdateChipTexts();
+    Relayout();
+    FillTreeRoots();
+    if (!cat->roots.empty()) SelectNodeInTree(cat->roots.back());
+    UpdateHeader();
+    UpdateSelectionUi();
+    std::size_t found = s.totalFiles - before;
+    std::wstring msg = found > 0 ? FmtNum(found) + L" Dateien anhand ihres Inhalts gefunden.\n\nSie stehen links unter "
+                                                   L"„Tiefensuche (Dateien ohne Namen)“, sortiert nach Typ. Fotos und Videos "
+                                                   L"sind – wenn möglich – nach Aufnahmedatum benannt."
+                                 : std::wstring(L"Die Tiefensuche hat keine weiteren Dateien gefunden.");
+    MessageBoxW(g->hwnd, msg.c_str(), L"Tiefensuche", MB_ICONINFORMATION);
+}
+
+void OfferDiagnosis() {
+    if (g->diagShown || !g->s.cat || g->s.totalFiles > 0 || g->scanning) return;
+    g->diagShown = true;
+    std::wstring t = L"Auf dem Datenträger wurden keine Dateien im Dateisystem gefunden.\n\nDiagnose:\n";
+    for (const auto& n : g->s.cat->notes) t += L"• " + W(n) + L"\n";
+    if (g->s.explore && !g->s.finished) {
+        t += L"\nFür die Tiefensuche (Suche nach Fotos/Videos/Dokumenten anhand ihres Inhalts) bitte „Komplett sichern“ "
+             L"verwenden.";
+        MessageBoxW(g->hwnd, t.c_str(), L"Keine Dateien gefunden", MB_ICONWARNING);
+        return;
+    }
+    t += L"\nTiefensuche jetzt starten? Sie durchsucht jeden Sektor nach Fotos, Videos und Dokumenten.";
+    if (MessageBoxW(g->hwnd, t.c_str(), L"Keine Dateien gefunden", MB_YESNO | MB_ICONQUESTION) == IDYES) StartDeepScan();
+}
+
 // ------------------------------------------------------------------ Layout / Kopf
 
 void UpdateChipTexts() {
@@ -1330,6 +1442,7 @@ void Relayout() {
     place(g->cancel, S(110));
     place(g->selNone, S(140));
     place(g->selAll, S(150));
+    place(g->deepScan, S(170));
     InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -1347,6 +1460,7 @@ void PaintMain(HWND hwnd) {
     Txt(dc, L"Gefundene Dateien", RECT{S(20), S(8), S(600), S(34)}, g->fTitle, RGB(255, 255, 255));
     std::wstring sub = g->headerSub;
     if (g->scanning) sub = g->scanStatus;
+    if (g->deepRunning) sub = g->deepStatus;
     Txt(dc, sub, RECT{S(20), S(33), rc.right - S(20), S(52)}, g->fSmall, cHeaderSub, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Suchfeld
@@ -1386,10 +1500,13 @@ void PaintMain(HWND hwnd) {
         }
     } else if (g->s.cat) {
         SelInfo si = Selection();
-        std::wstring t = si.files == 0 ? L"Noch nichts ausgewählt – Häkchen setzen (Leertaste) oder „Alle in Ansicht“."
+        std::wstring t = si.files == 0 ? L"Häkchen setzen, um Dateien auszuwählen."
                                        : L"Ausgewählt: " + FmtNum(si.files) + L" Dateien  ·  " + FormatBytes(si.bytes);
-        if (si.pending > 0) t += L"  ·  " + FmtNum(si.pending) + L" davon noch nicht gesichert";
-        Txt(dc, t, RECT{S(20), l.bottom.top, rc.right / 2, l.bottom.bottom}, si.files ? g->fBold : g->fSmall,
+        if (si.pending > 0 && !g->s.explore) t += L"  ·  " + FmtNum(si.pending) + L" davon noch nicht gesichert";
+        RECT btn{};
+        GetWindowRect(g->deepScan, &btn);
+        MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&btn), 2);
+        Txt(dc, t, RECT{S(20), l.bottom.top, std::max<LONG>(S(120), btn.left - S(12)), l.bottom.bottom}, si.files ? g->fBold : g->fSmall,
             si.files ? cText : cMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
@@ -1650,6 +1767,7 @@ void Create(HWND hwnd) {
                                      pc.hInstance, nullptr);
     SendMessageW(g->previewText, WM_SETFONT, reinterpret_cast<WPARAM>(g->fSmall), TRUE);
 
+    g->deepScan = MakeBtn(hwnd, L"Tiefensuche …", ID_DEEPSCAN, BKind::Secondary);
     g->selAll = MakeBtn(hwnd, L"Alle in Ansicht", ID_SEL_ALL, BKind::Secondary);
     g->selNone = MakeBtn(hwnd, L"Auswahl aufheben", ID_SEL_NONE, BKind::Secondary);
     g->cancel = MakeBtn(hwnd, L"Abbrechen", ID_CANCEL_RESTORE, BKind::Danger);
@@ -1691,6 +1809,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == ID_TIMER_REFRESH) {
             if (PullLive()) {
+                OfferDiagnosis();
                 UpdateHeader();
                 InvalidateRect(g->list, nullptr, FALSE);
                 UpdateSelectionUi();
@@ -1765,6 +1884,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MessageBoxW(hwnd, (FmtNum(pending.size()) + L" Dateien werden jetzt bevorzugt gesichert.\nDer Zustand wechselt "
                                                          L"auf „Intakt“, sobald sie kopiert sind.").c_str(),
                         L"Zuerst sichern", MB_ICONINFORMATION);
+        } else if (id == ID_DEEPSCAN) {
+            if (g->deepRunning) g->deepCancel = true;
+            else StartDeepScan();
         } else if (id == ID_RESTORE) {
             StartRestore();
         } else if (id == ID_CANCEL_RESTORE) {
@@ -1785,10 +1907,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         PullLive();
         UpdateHeader();
         UpdateSelectionUi();
-        if (g->s.cat && g->s.cat->roots.empty())
-            MessageBoxW(hwnd, L"In diesem Abbild wurde kein bekanntes Dateisystem (FAT, exFAT, NTFS) gefunden.", L"Gefundene Dateien",
-                        MB_ICONWARNING);
+        OfferDiagnosis();
         return 0;
+    case WM_DEEP_PROGRESS: {
+        auto* t = reinterpret_cast<std::wstring*>(lp);
+        g->deepStatus = *t;
+        delete t;
+        Layout l = Compute(hwnd);
+        InvalidateRect(hwnd, &l.header, FALSE);
+        return 0;
+    }
+    case WM_DEEP_DONE: {
+        auto* r = reinterpret_cast<std::shared_ptr<fsr::Catalog>*>(lp);
+        if (g->deepWorker.joinable()) g->deepWorker.join();
+        g->deepRunning = false;
+        SetWindowTextW(g->deepScan, L"Tiefensuche …");
+        bool cancelled = g->deepCancel;
+        if (*r && !cancelled) ApplyDeepResult(*r);
+        else if (cancelled) MessageBoxW(hwnd, L"Tiefensuche abgebrochen.", L"Tiefensuche", MB_ICONINFORMATION);
+        else MessageBoxW(hwnd, L"Das Abbild konnte nicht gelesen werden.", L"Tiefensuche", MB_ICONWARNING);
+        delete r;
+        Layout l = Compute(hwnd);
+        InvalidateRect(hwnd, &l.header, FALSE);
+        return 0;
+    }
     case WM_RESTORE_PROGRESS: {
         auto* t = reinterpret_cast<std::wstring*>(lp);
         g->restoreDone = static_cast<int>(wp);
@@ -1827,6 +1969,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_REFRESH);
+        if (g->deepWorker.joinable()) {
+            g->deepCancel = true;
+            g->deepWorker.join();
+        }
         if (g->worker.joinable()) {
             g->cancelRestore = true;
             g->worker.join();
@@ -1903,6 +2049,7 @@ void ShowLive(HWND owner, std::shared_ptr<job::LiveState> live) {
     UpdateHeader();
     UpdateSelectionUi();
     ShowWindow(g->hwnd, SW_SHOW);
+    OfferDiagnosis();
 }
 
 void OpenImageFile(HWND owner, const std::wstring& path) {

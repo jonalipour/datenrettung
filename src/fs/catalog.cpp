@@ -624,6 +624,14 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
     }
     if (found.empty()) cat.notes.push_back("Kein bekanntes Dateisystem (FAT, exFAT, NTFS) gefunden.");
     cat.finish();
+    if (cat.fileCount() == 0) {
+        // nichts gefunden: erklären, was auf dem Datenträger ist
+        if (progress) progress("Analysiere den Datenträger ...", 0);
+        if (!found.empty())
+            cat.notes.push_back("Das Dateisystem ist vorhanden, aber leer – der Datenträger wurde vermutlich formatiert oder "
+                                "alles gelöscht. Die Tiefensuche findet die alten Dateien oft trotzdem.");
+        for (auto& line : DiagnoseDisk(disk, nullptr)) cat.notes.push_back(line);
+    }
     if (progress) progress("Fertig eingelesen", cat.fileCount());
     return true;
 }
