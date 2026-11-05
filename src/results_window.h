@@ -20,4 +20,7 @@ bool PreTranslate(MSG* m);
 // Kommandozeile/Test: alle Dateien eines Abbilds wiederherstellen. Rückgabe: Anzahl Dateien.
 int RestoreAllCli(const std::wstring& image, const std::wstring& target, bool withDeleted);
 
+// Test: Datei wie ein Laufwerk im Explorer-Modus durchsuchen und alle Dateien direkt wiederherstellen.
+int ExplorerRestoreCli(const std::wstring& source, const std::wstring& cache, const std::wstring& target, bool withDeleted);
+
 }  // namespace results

@@ -149,6 +149,96 @@ constexpr size_t kMaxAbandoned = 32;
 
 }  // namespace
 
+// ---------------------------------------------------------------- Testhilfe: Fehler vortäuschen
+// Nur für automatische Tests. Umgebungsvariable DATENRETTUNG_TESTFEHLER, z.B.
+//   "bad:1048576-1052672,hang:5000000-5100000,flaky:9000000-9004096:2,deadafter:50000000,lostafter:80000000"
+// bad = Lesefehler, hang = Zeitüberschreitung, flaky = erst nach n Fehlversuchen lesbar,
+// deadafter = ab n gelesenen Bytes scheitert jeder Zugriff, lostafter = ab n Bytes ist das Laufwerk weg.
+namespace {
+struct Fault {
+    char kind;
+    i64 a, b;
+    int n;
+};
+struct FaultConfig {
+    std::vector<Fault> faults;
+    i64 deadAfter = -1, lostAfter = -1;
+    bool active = false;
+};
+std::mutex g_faultMutex;
+std::vector<std::pair<std::pair<i64, i64>, int>> g_flakyLeft;
+std::atomic<long long> g_faultBytes{0};
+
+const FaultConfig& Faults() {
+    static FaultConfig cfg = [] {
+        FaultConfig c;
+        wchar_t buf[4096] = {};
+        if (!GetEnvironmentVariableW(L"DATENRETTUNG_TESTFEHLER", buf, 4096)) return c;
+        std::wstring spec = buf;
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            size_t comma = spec.find(L',', pos);
+            std::wstring item = spec.substr(pos, comma == std::wstring::npos ? std::wstring::npos : comma - pos);
+            pos = comma == std::wstring::npos ? spec.size() + 1 : comma + 1;
+            size_t colon = item.find(L':');
+            if (colon == std::wstring::npos) continue;
+            std::wstring kind = item.substr(0, colon), rest = item.substr(colon + 1);
+            if (kind == L"deadafter") c.deadAfter = _wtoi64(rest.c_str());
+            else if (kind == L"lostafter") c.lostAfter = _wtoi64(rest.c_str());
+            else {
+                size_t dash = rest.find(L'-'), c2 = rest.find(L':');
+                if (dash == std::wstring::npos) continue;
+                Fault f{static_cast<char>(kind[0]), _wtoi64(rest.substr(0, dash).c_str()),
+                        _wtoi64(rest.substr(dash + 1, c2 == std::wstring::npos ? std::wstring::npos : c2 - dash - 1).c_str()),
+                        c2 == std::wstring::npos ? 0 : _wtoi(rest.substr(c2 + 1).c_str())};
+                c.faults.push_back(f);
+                if (f.kind == 'f') g_flakyLeft.push_back({{f.a, f.b}, f.n});
+            }
+        }
+        c.active = !c.faults.empty() || c.deadAfter >= 0 || c.lostAfter >= 0;
+        return c;
+    }();
+    return cfg;
+}
+}  // namespace
+
+// 0 = kein Fehler, sonst vorzutäuschendes Ergebnis
+static int InjectFault(i64 off, i64 len, DWORD timeoutMs, DWORD& err) {
+    const FaultConfig& c = Faults();
+    if (!c.active) return 0;
+    long long done = g_faultBytes.load();
+    if (c.lostAfter >= 0 && done >= c.lostAfter) {
+        err = ERROR_DEVICE_NOT_CONNECTED;
+        return 3;
+    }
+    if (c.deadAfter >= 0 && done >= c.deadAfter) {
+        err = ERROR_IO_DEVICE;
+        return 1;
+    }
+    for (const Fault& f : c.faults) {
+        if (off >= f.b || off + len <= f.a) continue;
+        if (f.kind == 'b') {
+            err = ERROR_CRC;
+            return 1;
+        }
+        if (f.kind == 'h') {
+            Sleep(std::min<DWORD>(timeoutMs, 1500));
+            err = ERROR_SEM_TIMEOUT;
+            return 2;
+        }
+        if (f.kind == 'f') {
+            std::lock_guard<std::mutex> lock(g_faultMutex);
+            for (auto& fl : g_flakyLeft)
+                if (fl.first.first == f.a && fl.first.second == f.b && fl.second > 0) {
+                    --fl.second;
+                    err = ERROR_CRC;
+                    return 1;
+                }
+        }
+    }
+    return 0;
+}
+
 int AbandonedRequestCount() {
     std::lock_guard<std::mutex> lock(g_abandonedMutex);
     return static_cast<int>(g_abandoned.size());
@@ -184,6 +274,15 @@ WinReader::~WinReader() {
 }
 
 bool WinReader::open() {
+    {
+        DWORD ferr = 0;
+        const FaultConfig& c = Faults();
+        if (c.active && c.lostAfter >= 0 && g_faultBytes.load() >= c.lostAfter) {
+            (void)ferr;
+            lastErr_ = ERROR_DEVICE_NOT_CONNECTED;
+            return false;
+        }
+    }
     if (!reopen()) return false;
     if (isDevice_) {
         DWORD ret = 0;
@@ -255,6 +354,19 @@ ReadStatus WinReader::read(i64 offset, std::uint32_t len, const std::uint8_t*& d
     got = 0;
     data = nullptr;
     ReapAbandoned();
+    if (lost_) {
+        lost_ = false;
+        lastErr_ = ERROR_DEVICE_NOT_CONNECTED;
+        return ReadStatus::DeviceLost;
+    }
+    {
+        DWORD ferr = 0;
+        int f = InjectFault(offset, len, timeoutMs_, ferr);
+        if (f) {
+            lastErr_ = ferr;
+            return f == 1 ? ReadStatus::BadData : f == 2 ? ReadStatus::Timeout : ReadStatus::DeviceLost;
+        }
+    }
 
     if (AbandonedRequestCount() >= static_cast<int>(kMaxAbandoned)) {
         lastErr_ = ERROR_SEM_TIMEOUT;
@@ -318,6 +430,7 @@ ReadStatus WinReader::read(i64 offset, std::uint32_t len, const std::uint8_t*& d
         DWORD n = 0;
         if (GetOverlappedResult(h_, &req_->ov, &n, FALSE)) {
             got = std::min<std::uint32_t>(n, len);
+            g_faultBytes += got;
             data = req_->buf;
             return ReadStatus::Ok;
         }

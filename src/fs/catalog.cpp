@@ -552,7 +552,11 @@ void ScanMbr(Source& disk, i64 sectorSize, std::vector<Found>& out, bool& isGpt)
             }
             continue;
         }
+        std::size_t before = out.size();
         ProbeVolume(disk, static_cast<i64>(start) * sectorSize, static_cast<i64>(count) * sectorSize, out);
+        // Laufwerke mit 4-KB-Sektoren (manche USB-Gehäuse): Tabelle zählt in 4096-Byte-Einheiten
+        if (out.size() == before && sectorSize == 512)
+            ProbeVolume(disk, static_cast<i64>(start) * 4096, static_cast<i64>(count) * 4096, out);
     }
 }
 

@@ -182,7 +182,7 @@ enum class Outcome { Complete, Damaged, Skipped, Failed, Stopped, Fatal };
 // Abbild gelesen. So werden die Verwaltungsdaten zuerst gesichert.
 class LiveSource : public fsr::Source {
 public:
-    LiveSource(rescue::Reader& r, rescue::Writer& w, RangeMap& map, const rescue::Config& cfg, const rescue::Hooks& hooks,
+    LiveSource(WinReader& r, rescue::Writer& w, RangeMap& map, const rescue::Config& cfg, const rescue::Hooks& hooks,
                const std::wstring& image, i64 size)
         : r_(r), w_(w), map_(map), cfg_(cfg), hooks_(hooks), image_(image), size_(size) {}
     ~LiveSource() override {
@@ -199,7 +199,8 @@ public:
         i64 end = std::min(off + static_cast<i64>(len), size_);
         const i64 g = 64 * 1024;
         i64 a = (off / g) * g, z = std::min(size_, ((end + g - 1) / g) * g);
-        if (result == PassResult::Done && map_.bytesIn(a, z) > 0) fetch(a, z);
+        // jeden fehlenden Bereich nur einmal versuchen (defekte Stellen nicht mehrfach quälen)
+        if (result == PassResult::Done && map_.bytesIn(a, z) > tried_.bytesIn(a, z) && hasUntried(a, z)) fetch(a, z);
         readImage(off, b, static_cast<std::size_t>(end - off));
         i64 bad = static_cast<i64>(len) - (end - off);
         map_.forEachIn(off, end, [&](i64 s, i64 e) {
@@ -210,11 +211,26 @@ public:
     }
 
 private:
+    bool hasUntried(i64 a, i64 z) const {
+        bool found = false;
+        map_.forEachIn(a, z, [&](i64 s, i64 e) {
+            if (!found && tried_.bytesIn(s, e) < e - s) found = true;
+        });
+        return found;
+    }
     void fetch(i64 a, i64 z) {
+        tried_.add(a, z);
         RangeMap part = map_.slice(a, z);
         PassResult r = rescue::copyPass(r_, w_, part, cfg_, hooks_);
         if (r == PassResult::Done && !part.empty()) r = rescue::trimPass(r_, w_, part, cfg_, hooks_);
         if (r == PassResult::Done && !part.empty()) r = rescue::scrapePass(r_, w_, part, cfg_, hooks_);
+        if (r == PassResult::Done && !part.empty()) {
+            // Verwaltungsdaten sind wichtig: noch einmal mit viel Geduld (z.B. langsam anlaufende Platte)
+            DWORD old = r_.timeout();
+            r_.setTimeout(std::max<DWORD>(old, 15000));
+            r = rescue::scrapePass(r_, w_, part, cfg_, hooks_);
+            r_.setTimeout(old);
+        }
         map_.assignRange(a, z, part);
         if (r != PassResult::Done) result = r;
     }
@@ -230,7 +246,7 @@ private:
         ReadFile(h_, b, static_cast<DWORD>(len), &n, &ov);  // hinter dem Dateiende bleibt es bei Nullen
     }
 
-    rescue::Reader& r_;
+    WinReader& r_;
     rescue::Writer& w_;
     RangeMap& map_;
     const rescue::Config& cfg_;
@@ -238,6 +254,7 @@ private:
     std::wstring image_;
     i64 size_;
     HANDLE h_ = INVALID_HANDLE_VALUE;
+    RangeMap tried_;  // schon versuchte Bereiche
 };
 
 class Runner {
@@ -285,7 +302,9 @@ private:
     ULONGLONG lastPublish_ = 0;
     void publish(const RangeMap& map, bool force);
     PassResult deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks);
-    void scanFileSystems(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
+    void LogCatalog(const fsr::Catalog& c);
+    void scanExistingImage(const std::wstring& image, i64 size);
+    void scanFileSystems(WinReader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
                          const rescue::Hooks& hooks, PassResult& res);
 
     // aktuell bearbeitetes Ziel (für Blockkarte und Restzeit)
@@ -336,7 +355,57 @@ void Runner::publish(const RangeMap& map, bool force) {
     ++live_->version;
 }
 
-void Runner::scanFileSystems(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
+void Runner::LogCatalog(const fsr::Catalog& c) {
+    for (const auto& note : c.notes) Log(L"   " + Utf8ToWide(note));
+    std::size_t perCat[fsr::CatCount] = {};
+    std::size_t files = 0, deleted = 0;
+    for (const auto& n : c.nodes) {
+        if (n.isDir() || (n.flags & fsr::NodeDetached)) continue;
+        ++files;
+        ++perCat[n.category];
+        if (n.flags & fsr::NodeDeleted) ++deleted;
+    }
+    Log(std::to_wstring(files) + L" Dateien gefunden (" + std::to_wstring(perCat[fsr::CatImage]) + L" Bilder, " +
+        std::to_wstring(perCat[fsr::CatVideo]) + L" Videos, " + std::to_wstring(perCat[fsr::CatDocument]) + L" Dokumente, " +
+        std::to_wstring(perCat[fsr::CatAudio]) + L" Musik), davon " + std::to_wstring(deleted) + L" gelöscht.");
+}
+
+void Runner::scanExistingImage(const std::wstring& image, i64 size) {
+    Log(L"Im Ziel liegt bereits ein vollständiges Abbild dieses Datenträgers – die Dateiliste wird daraus gelesen, "
+        L"der Datenträger selbst wird nicht erneut belastet.");
+    {
+        std::lock_guard<std::mutex> lock(live_->mu);
+        live_->imagePath = image;
+        live_->diskSize = size;
+        live_->missing.clear();
+        live_->bad.clear();
+        live_->scanning = true;
+    }
+    status_ = L"Lese Dateiliste aus dem vorhandenen Abbild ...";
+    ui(true);
+    fsr::FileSource src;
+    auto cat = std::make_shared<fsr::Catalog>();
+    if (!src.open(image)) {
+        Log(L"[FEHLER] Abbild kann nicht geöffnet werden: " + image);
+    } else {
+        src.setSize(size);
+        fsr::ScanDisk(src, *cat, [&](const std::string&, std::size_t found) {
+            status_ = L"Lese Dateiliste aus dem Abbild: " + std::to_wstring(found) + L" Dateien gefunden ...";
+            ui(false);
+            return !stopped();
+        });
+        LogCatalog(*cat);
+    }
+    {
+        std::lock_guard<std::mutex> lock(live_->mu);
+        live_->catalog = cat;
+        live_->scanning = false;
+        ++live_->version;
+    }
+    if (cb_.catalogReady) cb_.catalogReady();
+}
+
+void Runner::scanFileSystems(WinReader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
                              const rescue::Hooks& hooks, PassResult& res) {
     {
         std::lock_guard<std::mutex> lock(live_->mu);
@@ -363,20 +432,7 @@ void Runner::scanFileSystems(rescue::Reader& r, rescue::Writer& w, RangeMap& map
         if (res == PassResult::Done) res = PassResult::Stopped;
         return;
     }
-    for (const auto& note : cat->notes) Log(L"   " + Utf8ToWide(note));
-    std::size_t perCat[fsr::CatCount] = {};
-    std::size_t files = 0, deleted = 0;
-    for (const auto& n : cat->nodes) {
-        if (n.isDir() || (n.flags & fsr::NodeDetached)) continue;
-        ++files;
-        ++perCat[n.category];
-        if (n.flags & fsr::NodeDeleted) ++deleted;
-    }
-    std::wstring summary = std::to_wstring(files) + L" Dateien gefunden (" + std::to_wstring(perCat[fsr::CatImage]) + L" Bilder, " +
-                           std::to_wstring(perCat[fsr::CatVideo]) + L" Videos, " + std::to_wstring(perCat[fsr::CatDocument]) +
-                           L" Dokumente, " + std::to_wstring(perCat[fsr::CatAudio]) + L" Musik), davon " +
-                           std::to_wstring(deleted) + L" gelöscht.";
-    Log(summary);
+    LogCatalog(*cat);
     if (cfg_.exploreOnly)
         Log(L"Dateien jetzt ansehen, auswählen und kopieren – gelesen wird nur, was angefordert wird.");
     else
@@ -563,6 +619,24 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
                 continue;
             }
             t.info.size = reader->deviceSize();
+            // Aufwecken: eine schlafende Festplatte braucht bis zu ~10 s zum Anlaufen
+            DWORD oldTimeout = reader->timeout();
+            reader->setTimeout(30000);
+            const std::uint8_t* wd = nullptr;
+            std::uint32_t wg = 0;
+            ReadStatus ws = reader->read(0, 4096, wd, wg);
+            reader->setTimeout(oldTimeout);
+            if (ws == ReadStatus::DeviceLost) {
+                if (!waitForDevice(ErrorText(reader->lastError()))) return Outcome::Stopped;
+                continue;
+            }
+            if (ws != ReadStatus::Ok && phase == 2 && !map.contains(0)) {
+                // Sektor 0 war schon gelesen und geht jetzt nicht mehr -> Laufwerk getrennt/hängt
+                Log(L"   -> Eine bereits gesicherte Stelle ist jetzt unlesbar – das Laufwerk wurde vermutlich getrennt.");
+                if (!waitForDevice(ErrorText(reader->lastError()))) return Outcome::Stopped;
+                continue;
+            }
+            if (ws != ReadStatus::Ok) Log(L"Hinweis: Der Anfang des Datenträgers (Sektor 0) ist nicht lesbar.");
         }
         const i64 size = t.info.size;
 
@@ -648,8 +722,13 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
             }
         };
         rescue::Hooks hooks;
+        int errorsInRow = 0;
+        i64 lastGood = -1;
+        bool probeLost = false;
         hooks.checkpoint = [&] { return checkpoint(); };
         hooks.progress = [&](i64 n, i64 off, i64 len) {
+            errorsInRow = 0;
+            lastGood = off;
             curPos_ = off + len;
             curBad_.remove(off, off + len);
             st_.savedBytes += n;
@@ -660,6 +739,32 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
             maybeSaveMap(false);
         };
         hooks.error = [&](ReadStatus s, i64 off, i64 len) {
+            if (++errorsInRow >= 6) {
+                // Mehrere Fehler hintereinander: ist das Laufwerk überhaupt noch da? Eine schon gesicherte Stelle prüfen.
+                errorsInRow = 0;
+                i64 probeAt = lastGood;
+                if (probeAt < 0) {
+                    // erste Stelle, die laut Karte bereits gesichert ist
+                    i64 cand = 0;
+                    for (const auto& r : map.list()) {
+                        if (r.first > cand) break;
+                        cand = r.second;
+                    }
+                    if (cand < size) probeAt = cand;
+                }
+                bool alive = true;
+                if (probeAt >= 0) {
+                    WinReader probe(t.src, t.isDevice, 5000, 65536);
+                    const std::uint8_t* pd = nullptr;
+                    std::uint32_t pg = 0;
+                    alive = probe.open() && probe.read((probeAt / 4096) * 4096, 4096, pd, pg) == ReadStatus::Ok && pg > 0;
+                }
+                if (!alive) {
+                    Log(L"   -> Auch eine vorher lesbare Stelle ist jetzt unlesbar – das Laufwerk wurde vermutlich getrennt.");
+                    reader->markLost();
+                    probeLost = true;
+                }
+            }
             curPos_ = off + len;
             curBad_.add(off, std::min(off + len, size));
             mapDirty = true;
@@ -724,7 +829,7 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
             saveMap(mapPath, map, size);
             w.close();
             reader.reset();
-            if (sourceAlive()) {
+            if (sourceAlive() && !probeLost) {
                 // Laufwerk ist noch da, aber der Treiber hängt -> kurz Luft lassen und weiter
                 Log(L"   -> Laufwerk hängt, warte 5 Sekunden ...");
                 Sleep(5000);
@@ -974,6 +1079,7 @@ void Runner::run() {
         t.isDevice = true;
         RangeMap map;
         Outcome o = processFile(t, map, 1);
+        if (o == Outcome::Skipped && live_) scanExistingImage(t.dst, t.info.size);
         handle(t, o, map, 1);
     } else if (srcIsDir) {
         Log(L"Modus: Ordner/Laufwerk dateiweise retten");

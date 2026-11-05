@@ -1030,6 +1030,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && std::wstring(argv[1]) == L"--cli") return RunCli(argc, argv);
+    if (argv && argc >= 5 && std::wstring(argv[1]) == L"--test-explorer") {
+        if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+            FILE* f;
+            _wfreopen_s(&f, L"CONOUT$", L"w", stdout);
+        }
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        int n = results::ExplorerRestoreCli(argv[2], argv[3], argv[4], argc >= 6 && std::wstring(argv[5]) == L"--geloeschte");
+        return n < 0 ? 1 : 0;
+    }
     if (argv && argc >= 4 && std::wstring(argv[1]) == L"--alle-wiederherstellen") {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         int n = results::RestoreAllCli(argv[2], argv[3], argc >= 5 && std::wstring(argv[4]) == L"--geloeschte");

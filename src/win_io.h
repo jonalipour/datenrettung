@@ -79,6 +79,9 @@ public:
     std::uint32_t alignment() const override { return align_; }
 
     rescue::i64 deviceSize() const { return devSize_; }  // nur bei Laufwerken
+    void setTimeout(DWORD ms) { timeoutMs_ = ms; }
+    DWORD timeout() const { return timeoutMs_; }
+    void markLost() { lost_ = true; }  // nächster Lesezugriff meldet "Laufwerk weg"
     DWORD lastError() const { return lastErr_; }
     bool usingBuffered() const { return buffered_; }
 
@@ -97,6 +100,7 @@ private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
     Request* req_ = nullptr;
     bool buffered_ = false;
+    bool lost_ = false;
     DWORD lastErr_ = 0;
 };
 

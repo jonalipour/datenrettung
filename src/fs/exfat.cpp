@@ -26,8 +26,12 @@ private:
     bool valid(std::uint32_t c) const { return c >= 2 && c < clusterCount_ + 2; }
     i64 pos(std::uint32_t c) const { return heap_ + static_cast<i64>(c - 2) * cs_; }
     // Lage einer Datei; deleted = gelöscht (FAT-Kette evtl. weg)
-    void extents(Node& n, std::uint32_t first, i64 length, bool noFatChain, bool deleted);
-    void readDir(const Pending& d, std::deque<Pending>& queue);
+    void extents(Node& n, std::uint32_t first, i64 length, bool noFatChain, bool deleted, bool isDir = false);
+    std::uint32_t findDirContinuation(std::uint32_t c);
+    void claim(const Node& n);
+    void readDir(const Pending& d, std::deque<Pending>& queue, std::size_t startOff = 0);
+    bool searchDirs_ = false;                                   // 2. Durchgang: Ordnerstücke suchen
+    std::vector<std::pair<Pending, std::size_t>> redo_;          // Ordner mit unterbrochener Kette
 
     Source& disk_;
     i64 volOff_;
@@ -37,11 +41,73 @@ private:
     i64 heap_ = 0, cs_ = 0;
     std::uint32_t clusterCount_ = 0;
     std::vector<std::uint32_t> fat_;
+    std::vector<std::uint8_t> fatBad_;  // 1 = FAT-Eintrag stammt aus einem unlesbaren Sektor
     ClusterBitmap bitmap_;
     std::set<std::uint32_t> visited_;
+    std::vector<std::uint8_t> claimed_;  // Cluster, die bekannten Dateien gehören
 };
 
-void ExFatVolume::extents(Node& n, std::uint32_t first, i64 length, bool noFatChain, bool deleted) {
+std::uint16_t SetChecksum(const std::uint8_t* set, std::size_t count, bool forceInUse);
+
+// Sieht der Sektor wie Ordnerdaten aus (Eintragssätze mit gültigen Typen)?
+bool LooksLikeDirData(const std::uint8_t* b, std::size_t len) {
+    int valid = 0, named = 0;
+    for (std::size_t o = 0; o + 32 <= len; o += 32) {
+        std::uint8_t t = b[o];
+        if (t == 0x00) {
+            for (std::size_t k = o; k < len; ++k)
+                if (b[k]) return false;
+            break;
+        }
+        switch (t) {
+        case 0x81: case 0x82: case 0x83: case 0xA0: case 0xA1: case 0xA2: break;
+        case 0x85: case 0x05: {
+            std::size_t sc = b[o + 1];
+            if (sc < 2 || sc > 18) return false;
+            if (o + 32 * (sc + 1) <= len && SetChecksum(b + o, sc + 1, t == 0x05) != U16(b + o + 2)) return false;
+            ++named;
+            break;
+        }
+        case 0xC0: case 0x40:
+            if (b[o + 3] == 0) return false;
+            ++named;
+            break;
+        case 0xC1: case 0x41:
+            if (b[o + 1] != 0) return false;
+            ++named;
+            break;
+        default: return false;
+        }
+        ++valid;
+    }
+    return valid >= 2 && named > 0;
+}
+
+void ExFatVolume::claim(const Node& n) {
+    for (const Extent& e : n.extents) {
+        if (e.diskOffset < heap_) continue;
+        i64 c0 = (e.diskOffset - heap_) / cs_ + 2;
+        for (i64 k = 0; k * cs_ < e.length; ++k)
+            if (static_cast<std::size_t>(c0 + k) < claimed_.size()) claimed_[static_cast<std::size_t>(c0 + k)] = 1;
+    }
+}
+
+// Zuordnungstabelle unlesbar: das nächste Stück eines Ordners anhand seines Aufbaus suchen
+std::uint32_t ExFatVolume::findDirContinuation(std::uint32_t c) {
+    std::uint8_t buf[512];
+    int reads = 0;
+    for (std::uint32_t x = c + 1; valid(x) && reads < 512; ++x) {
+        if (bitmap_.valid && !bitmap_.used(x - 2)) continue;
+        if (x < claimed_.size() && claimed_[x]) continue;
+        if (visited_.count(x)) continue;  // Anfang eines anderen Ordners
+        ++reads;
+        if (disk_.read(pos(x), buf, sizeof buf)) continue;
+        if (LooksLikeDirData(buf, sizeof buf)) return x;
+    }
+    return 0;
+}
+
+void ExFatVolume::extents(Node& n, std::uint32_t first, i64 length, bool noFatChain, bool deleted, bool isDir) {
     if (length <= 0) return;
     if (!valid(first)) {
         n.flags |= NodeTruncated;
@@ -62,6 +128,17 @@ void ExFatVolume::extents(Node& n, std::uint32_t first, i64 length, bool noFatCh
                 break;
             }
             if (!valid(nx)) {
+                if (c < fatBad_.size() && fatBad_[c] && valid(c + 1)) {
+                    // Eintrag unlesbar: Dateien liegen meist am Stück; Ordner wachsen verstreut -> suchen
+                    n.flags |= NodeGuessed | NodeMetaDamaged;
+                    std::uint32_t nextC = isDir ? (searchDirs_ ? findDirContinuation(c) : 0) : c + 1;
+                    if (!nextC) {
+                        ++i;
+                        break;
+                    }
+                    c = nextC;
+                    continue;
+                }
                 ++i;
                 break;
             }
@@ -70,6 +147,10 @@ void ExFatVolume::extents(Node& n, std::uint32_t first, i64 length, bool noFatCh
         if (i >= need) {
             chainOk = true;
             n.extents = std::move(ex);
+        } else if (isDir && !deleted && (n.flags & NodeGuessed)) {
+            // Ordner mit unterbrochener Kette (unlesbare Zuordnungstabelle): nur den sicheren Teil verwenden
+            n.extents = std::move(ex);
+            return;
         } else if (!deleted) {
             n.flags |= NodeMetaDamaged;
         }
@@ -98,7 +179,7 @@ void ExFatVolume::extents(Node& n, std::uint32_t first, i64 length, bool noFatCh
     }
 }
 
-static std::uint16_t SetChecksum(const std::uint8_t* set, std::size_t count, bool forceInUse) {
+std::uint16_t SetChecksum(const std::uint8_t* set, std::size_t count, bool forceInUse) {
     std::uint16_t cs = 0;
     for (std::size_t i = 0; i < count * 32; ++i) {
         if (i == 2 || i == 3) continue;
@@ -109,10 +190,16 @@ static std::uint16_t SetChecksum(const std::uint8_t* set, std::size_t count, boo
     return cs;
 }
 
-void ExFatVolume::readDir(const Pending& d, std::deque<Pending>& queue) {
+void ExFatVolume::readDir(const Pending& d, std::deque<Pending>& queue, std::size_t startOff) {
     Node tmp;
-    extents(tmp, d.cluster, d.length, d.noFatChain, d.deleted);
-    i64 total = std::min<i64>(d.length, 64 << 20);
+    extents(tmp, d.cluster, d.length, d.noFatChain, d.deleted, true);
+    claim(tmp);
+    i64 covered = 0;
+    for (auto& e : tmp.extents) covered = std::max(covered, e.fileOffset + e.length);
+    // Kette wegen unlesbarer Zuordnungstabelle unterbrochen: Rest im 2. Durchgang suchen
+    bool broken = !searchDirs_ && covered < d.length && (tmp.flags & NodeGuessed);
+    std::size_t resumeAt = 0;
+    i64 total = std::min<i64>({d.length, covered, i64(64) << 20});
     std::vector<std::uint8_t> data(static_cast<std::size_t>(std::max<i64>(0, total)));
     for (auto& e : tmp.extents) {
         if (e.fileOffset >= total) break;
@@ -121,10 +208,15 @@ void ExFatVolume::readDir(const Pending& d, std::deque<Pending>& queue) {
             cat_.nodes[static_cast<std::size_t>(d.node)].flags |= NodeMetaDamaged;
     }
 
-    for (std::size_t off = 0; off + 32 <= data.size();) {
+    resumeAt = data.size();
+    for (std::size_t off = startOff; off + 32 <= data.size();) {
         const std::uint8_t* e = &data[off];
         std::uint8_t type = e[0];
-        if (type == 0x00) break;
+        if (type == 0x00) {
+            resumeAt = data.size();
+            broken = false;  // echtes Ende des Ordners
+            break;
+        }
         if (type == 0x83 && d.node == root_) {  // Volume-Label
             int n = std::min<int>(e[1], 11);
             std::vector<std::uint16_t> w;
@@ -138,6 +230,10 @@ void ExFatVolume::readDir(const Pending& d, std::deque<Pending>& queue) {
         }
         bool deleted = !(type & 0x80) || d.deleted;
         std::size_t sc = e[1];
+        if (broken && sc >= 2 && sc <= 18 && off + 32 * (sc + 1) > data.size()) {
+            resumeAt = off;  // Eintragssatz reicht ins fehlende Stück
+            break;
+        }
         if (sc < 2 || sc > 18 || off + 32 * (sc + 1) > data.size()) {
             off += 32;
             continue;
@@ -195,12 +291,14 @@ void ExFatVolume::readDir(const Pending& d, std::deque<Pending>& queue) {
                 n.extents = std::move(cut);
             }
         }
+        if (!isDir) claim(n);
         std::int32_t idx = cat_.add(std::move(n));
         if (isDir && valid(first) && dataLen > 0 && visited_.insert(first).second)
             queue.push_back(Pending{first, dataLen, noFatChain, idx, deleted});
         off += 32 * (sc + 1);
         if (!tick_.tick("Lese Ordner ...")) return;
     }
+    if (broken) redo_.push_back({d, resumeAt});
 }
 
 bool ExFatVolume::scan() {
@@ -221,14 +319,25 @@ bool ExFatVolume::scan() {
     // FAT laden (bei Fehlern zweite FAT versuchen, falls vorhanden)
     std::vector<std::uint8_t> raw(static_cast<std::size_t>(clusterCount_ + 2) * 4);
     const std::size_t chunk = 256 * 1024;
+    fatBad_.assign(clusterCount_ + 2, 0);
+    claimed_.assign(clusterCount_ + 2, 0);
     for (std::size_t p = 0; p < raw.size(); p += chunk) {
         std::size_t len = std::min(chunk, raw.size() - p);
-        if (disk_.read(volOff_ + fatOff + static_cast<i64>(p), raw.data() + p, len) && bs[110] > 1) {
+        if (disk_.read(volOff_ + fatOff + static_cast<i64>(p), raw.data() + p, len)) {
+            // sektorweise prüfen, welche Einträge unlesbar sind (ggf. aus der zweiten FAT)
             i64 fatLen = static_cast<i64>(U32(bs + 84)) * bps;
-            disk_.read(volOff_ + fatOff + fatLen + static_cast<i64>(p), raw.data() + p, len);
+            for (std::size_t q = p; q < p + len; q += static_cast<std::size_t>(bps)) {
+                std::size_t sl = std::min<std::size_t>(static_cast<std::size_t>(bps), p + len - q);
+                if (disk_.read(volOff_ + fatOff + static_cast<i64>(q), raw.data() + q, sl) == 0) continue;
+                if (bs[110] > 1 && disk_.read(volOff_ + fatOff + fatLen + static_cast<i64>(q), raw.data() + q, sl) == 0) continue;
+                for (std::size_t e = q / 4; e < (q + sl) / 4 && e < fatBad_.size(); ++e) fatBad_[e] = 1;
+            }
         }
         if (!tick_.tick("Lese Dateizuordnungstabelle ...")) return false;
     }
+    std::size_t badEntries = static_cast<std::size_t>(std::count(fatBad_.begin(), fatBad_.end(), 1));
+    if (badEntries) cat_.notes.push_back("exFAT: " + std::to_string(badEntries) + " Einträge der Zuordnungstabelle unlesbar – "
+                                         "betroffene Dateien werden als zusammenhängend angenommen.");
     fat_.resize(clusterCount_ + 2);
     for (std::size_t c = 0; c < fat_.size(); ++c) fat_[c] = U32(&raw[c * 4]);
 
@@ -240,7 +349,14 @@ bool ExFatVolume::scan() {
         while (valid(c) && seen.insert(c).second && rootLen < (i64(64) << 20)) {
             rootLen += cs_;
             std::uint32_t nx = fat_[c];
-            if (!valid(nx)) break;
+            if (!valid(nx)) {
+                // Eintrag unlesbar: Ende des Ordners unbekannt, die folgenden Cluster mitlesen (Ende-Markierung stoppt)
+                if (fatBad_[c] && valid(c + 1) && rootLen < 8 * cs_) {
+                    c = c + 1;
+                    continue;
+                }
+                break;
+            }
             c = nx;
         }
     }
@@ -281,6 +397,22 @@ bool ExFatVolume::scan() {
         queue.pop_front();
         readDir(d, queue);
         if (!tick_.tick("Lese Ordner ...", true)) return false;
+    }
+    // 2. Durchgang: Ordner, deren Kette durch die defekte Zuordnungstabelle unterbrochen ist.
+    // Jetzt sind alle anderen Dateien bekannt, die Suche nach den restlichen Ordnerstücken ist zuverlässiger.
+    if (!redo_.empty()) {
+        searchDirs_ = true;
+        auto redo = redo_;
+        redo_.clear();
+        for (auto& r : redo) {
+            readDir(r.first, queue, r.second);
+            while (!queue.empty()) {
+                Pending d = queue.front();
+                queue.pop_front();
+                readDir(d, queue);
+                if (!tick_.tick("Lese Ordner ...", true)) return false;
+            }
+        }
     }
     return true;
 }

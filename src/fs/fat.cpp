@@ -76,6 +76,8 @@ private:
     std::vector<std::uint32_t> fat_;
     std::set<std::uint32_t> visitedDirs_;
     std::size_t fatBadSectors_ = 0;
+    std::vector<std::size_t> badFatSectors_;  // Byte-Positionen unlesbarer FAT-Sektoren
+    std::vector<std::uint8_t> entryBad_;      // 1 = FAT-Eintrag unlesbar
 };
 
 bool FatVolume::loadFat() {
@@ -97,7 +99,10 @@ bool FatVolume::loadFat() {
                     fixed = true;
                 }
             }
-            if (!fixed) ++fatBadSectors_;
+            if (!fixed) {
+                ++fatBadSectors_;
+                badFatSectors_.push_back(s);
+            }
         }
         if (!tick_.tick("Lese Dateizuordnungstabelle ...")) return false;
     }
@@ -114,6 +119,13 @@ bool FatVolume::loadFat() {
             std::uint16_t v = U16(&raw[o]);
             fat_[c] = (c & 1) ? (v >> 4) : (v & 0x0FFF);
         }
+    }
+    entryBad_.assign(fat_.size(), 0);
+    for (std::size_t bsPos : badFatSectors_) {
+        std::size_t from = bits_ == 12 ? bsPos * 2 / 3 : bsPos * 8 / bits_;
+        std::size_t to = bits_ == 12 ? (bsPos + static_cast<std::size_t>(bps_)) * 2 / 3 + 1
+                                     : (bsPos + static_cast<std::size_t>(bps_)) * 8 / bits_;
+        for (std::size_t e = from; e < to && e < entryBad_.size(); ++e) entryBad_[e] = 1;
     }
     if (fatBadSectors_)
         cat_.notes.push_back("FAT: " + std::to_string(fatBadSectors_) + " Sektor(en) der Zuordnungstabelle unlesbar.");
@@ -149,6 +161,13 @@ void FatVolume::fileExtents(Node& n, std::uint32_t first, bool deleted, bool isD
         if (isEnd(nx) || nx == badMark_) {
             ++i;
             break;
+        }
+        if (isDir && c < entryBad_.size() && entryBad_[c] && (nx == 0 || !validCluster(nx)) && i < 16 &&
+            validCluster(c + 1)) {
+            // Ordner, dessen FAT-Eintrag unlesbar ist: die folgenden Cluster mitlesen (Ende-Markierung stoppt)
+            n.flags |= NodeGuessed | NodeMetaDamaged;
+            c = c + 1;
+            continue;
         }
         if (nx == 0 || !validCluster(nx) || (isDir && !seen.insert(nx).second)) {
             // Kette kaputt: zusammenhängend weiter annehmen

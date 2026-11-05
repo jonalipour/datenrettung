@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <map>
@@ -2138,6 +2139,75 @@ int RestoreAllCli(const std::wstring& image, const std::wstring& target, bool wi
     RestoreResult res;
     DoRestore(job, cancel, [](int, const std::wstring&) {}, res);
     return res.ok + res.damaged;
+}
+
+int ExplorerRestoreCli(const std::wstring& source, const std::wstring& cache, const std::wstring& target, bool withDeleted) {
+    auto live = std::make_shared<job::LiveState>();
+    live->exploreOnly = true;
+    job::JobConfig cfg;
+    cfg.src = source;
+    cfg.dst = cache;
+    cfg.treatAsDevice = true;
+    cfg.exploreOnly = true;
+    cfg.live = live;
+    job::JobCallbacks cb;
+    cb.log = [](const std::wstring& l) { std::printf("%s\n", WideToUtf8(l).c_str()); std::fflush(stdout); };
+    cb.autoPaused = [](const std::wstring&) { job::g_cancel = true; };
+    job::g_cancel = false;
+    job::g_paused = false;
+    std::thread worker([&] { job::Run(cfg, cb); });
+    std::shared_ptr<const fsr::Catalog> cat;
+    for (int i = 0; i < 1200 && !cat; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(live->mu);
+            cat = live->catalog;
+            if (live->finished) break;
+        }
+        if (!cat) Sleep(100);
+    }
+    int result = -1;
+    if (cat) {
+        RestoreJob rj;
+        rj.cat = cat;
+        rj.live = live;
+        for (std::size_t i = 0; i < cat->nodes.size(); ++i) {
+            const Node& n = cat->nodes[i];
+            if (n.isDir() || (n.flags & fsr::NodeDetached)) continue;
+            bool del = false;
+            for (std::int32_t p = static_cast<std::int32_t>(i); p >= 0; p = cat->nodes[static_cast<std::size_t>(p)].parent)
+                if (cat->nodes[static_cast<std::size_t>(p)].flags & fsr::NodeDeleted) del = true;
+            if (del && !withDeleted) continue;
+            rj.nodes.push_back(static_cast<std::int32_t>(i));
+        }
+        std::vector<std::pair<i64, i64>> ranges;
+        for (std::int32_t i : rj.nodes) {
+            const Node& n = cat->nodes[static_cast<std::size_t>(i)];
+            for (const auto& e : n.extents)
+                if (e.diskOffset >= 0 && e.fileOffset < n.size)
+                    ranges.emplace_back(e.diskOffset, e.diskOffset + std::min(e.length, n.size - e.fileOffset));
+        }
+        {
+            std::lock_guard<std::mutex> lock(live->mu);
+            live->priority.insert(live->priority.end(), ranges.begin(), ranges.end());
+            rj.waitSeq = ++live->prioSeq;
+            rj.image = live->imagePath;
+            rj.diskSize = live->diskSize;
+            rj.missing = live->missing;
+            rj.bad = live->bad;
+        }
+        rj.waitForPending = true;
+        rj.target = target;
+        std::atomic<bool> cancel{false};
+        RestoreResult res;
+        DoRestore(rj, cancel, [](int, const std::wstring&) {}, res);
+        std::printf("# Explorer-Wiederherstellung: %d intakt, %d beschaedigt, %d Fehler\n", res.ok, res.damaged, res.failed);
+        result = res.ok + res.damaged;
+    } else {
+        std::printf("# Keine Dateiliste erhalten\n");
+    }
+    job::g_cancel = true;
+    worker.join();
+    return result;
 }
 
 bool PreTranslate(MSG* m) {
