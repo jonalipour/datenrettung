@@ -57,4 +57,51 @@ for T in 16 32; do
   mcopy -s -i f$T.img src/* ::/; mdel -i f$T.img ::/GELOESCHT.JPG
   tosparse f$T.img $OUT/fat$T.blk
 done
+# NTFS mit extrem zerstückelter Datei: Daten UND Dateiname stehen in Erweiterungs-Datensätzen
+truncate -s 16M fr.img
+L=$(losetup -f --show fr.img); mkfs.ntfs -q -F -f -c 512 -L FRAG $L >/dev/null 2>&1
+ntfs-3g $L mnt
+python3 - mnt <<'PY'
+import sys, os
+m = sys.argv[1]; os.mkdir(m + '/f')
+for i in range(2400): open(m + '/f/%d' % i, 'wb').write(bytes(1024))
+try:
+    with open(m + '/fueller', 'wb') as f:
+        while True: f.write(b'\0' * 65536); f.flush()
+except OSError: pass
+os.sync()
+for i in range(0, 2400, 2): os.remove(m + '/f/%d' % i)
+os.sync()
+data = b''.join(('Zeile %06d der stark zerstueckelten Datei\n' % i).encode() for i in range(30000))
+try: open(m + "/zerstueckelt.log", "wb").write(data[:1100000])
+except OSError: pass
+PY
+fusermount3 -u mnt; sleep 1; losetup -d $L
+# $LogFile (für den Test unwichtig, sonst MB an 0xFF) mit Nullen überschreiben -> kleine Testdatei
+for run in $(istat fr.img 2 | sed -n '/^[0-9]/p'); do dd if=/dev/zero of=fr.img bs=512 seek=$run count=1 conv=notrunc 2>/dev/null; done
+tosparse fr.img $OUT/ntfs_attrlist.blk
+# Erweiterte Partition mit zwei logischen Laufwerken in EINER Tabelle (kommt in der Praxis vor)
+python3 - ext.img <<'PY'
+import sys, struct
+size = 64 * 1024 * 1024; img = bytearray(size)
+def entry(t, start, count): return bytes([0, 0, 0, 0, t, 0, 0, 0]) + struct.pack('<II', start, count)
+mbr = bytearray(512)
+mbr[446:462] = entry(0x0C, 2048, 20480)          # primär
+mbr[462:478] = entry(0x05, 24576, 100000)        # erweitert
+mbr[510:512] = b'\x55\xaa'; img[0:512] = mbr
+ebr = bytearray(512)                              # EBR mit zwei logischen + Verweis
+ebr[446:462] = entry(0x0C, 2048, 20480)
+ebr[462:478] = entry(0x0C, 24576, 20480)
+ebr[478:494] = entry(0x05, 49152, 40000)
+ebr[510:512] = b'\x55\xaa'; img[24576*512:24576*512+512] = ebr
+ebr2 = bytearray(512); ebr2[446:462] = entry(0x0C, 2048, 20480); ebr2[510:512] = b'\x55\xaa'
+img[(24576+49152)*512:(24576+49152)*512+512] = ebr2
+open(sys.argv[1], 'wb').write(img)
+PY
+for p in 2048 26624 49152 75776; do
+  dd if=/dev/zero of=part.img bs=512 count=20480 2>/dev/null; mkfs.vfat -n P$p part.img >/dev/null
+  echo "Partition ab Sektor $p" > p.txt; mcopy -i part.img p.txt ::/p$p.txt
+  dd if=part.img of=ext.img bs=512 seek=$p conv=notrunc 2>/dev/null
+done
+tosparse ext.img $OUT/extpart.blk
 rm -rf $W; ls -la $OUT

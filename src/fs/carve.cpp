@@ -642,6 +642,7 @@ std::vector<std::string> DiagnoseDisk(Source& disk, const rescue::RangeMap* miss
     };
     if (bad0) out.push_back("Sektor 0 (Partitionstabelle) ist unlesbar.");
     else if (zero0) out.push_back("Sektor 0 (Partitionstabelle) enthält nur Nullen.");
+    else if (DetectFs(s0, nullptr) != FsType::Unknown) out.push_back("Sektor 0: Dateisystem ohne Partitionstabelle (wie bei vielen USB-Sticks).");
     else if (s0[510] == 0x55 && s0[511] == 0xAA) {
         out.push_back("Sektor 0: gültige Signatur 55 AA.");
         for (int i = 0; i < 4; ++i) {

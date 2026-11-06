@@ -45,7 +45,21 @@ private:
     std::vector<Extent> mft_;
     i64 mftSize_ = 0;
     std::vector<RecInfo> recs_;
-    std::vector<std::pair<std::uint64_t, std::vector<Extent>>> extData_;  // Datenstücke aus Erweiterungs-Datensätzen
+    struct ExtData {
+        std::uint64_t base;
+        std::vector<Extent> extents;
+        i64 size = -1;              // nur im Stück ab VCN 0 bekannt
+        std::uint32_t compUnit = 0;
+        bool compressed = false, encrypted = false;
+    };
+    std::vector<ExtData> extData_;  // Datenstücke aus Erweiterungs-Datensätzen
+    struct ExtName {
+        std::uint64_t base;
+        std::string name;
+        std::uint64_t parentRef;
+        int rank;
+    };
+    std::vector<ExtName> extNames_;  // Dateinamen, die in Erweiterungs-Datensätzen stehen
     std::vector<Extent> bitmapExtents_;
     i64 bitmapSize_ = 0;
     std::size_t damagedRecords_ = 0;
@@ -126,12 +140,34 @@ void NtfsVolume::parseRecord(std::uint64_t nr, std::uint8_t* rec, bool damaged) 
 
     auto list = attrs(rec);
     if (baseRef != 0) {
+        // Dateiname kann ebenfalls ausgelagert sein
+        for (const Attr& a : list) {
+            if (a.type != 0x30 || a.p[8]) continue;
+            const std::uint8_t* v = a.p + U16(a.p + 20);
+            std::uint32_t vlen = U32(a.p + 16);
+            if (vlen < 66 || v + vlen > a.p + a.len) continue;
+            int len = v[64], ns = v[65];
+            if (66u + len * 2u > vlen) continue;
+            std::vector<std::uint16_t> w(static_cast<std::size_t>(len));
+            for (int i = 0; i < len; ++i) w[static_cast<std::size_t>(i)] = U16(v + 66 + 2 * i);
+            extNames_.push_back(ExtName{baseRef, Utf16ToUtf8(w.data(), w.size()), U64(v),
+                                        (ns == 1 || ns == 3) ? 3 : (ns == 0 ? 2 : 1)});
+        }
         // Erweiterungs-Datensatz: weitere Datenstücke einer großen, zerstückelten Datei
         for (const Attr& a : list)
             if (a.type == 0x80 && a.p[8] && a.p[9] == 0) {
-                std::vector<Extent> ex;
-                decodeRuns(a.p, a.len, ex);
-                extData_.emplace_back(baseRef, std::move(ex));
+                ExtData ed;
+                ed.base = baseRef;
+                decodeRuns(a.p, a.len, ed.extents);
+                if (U64(a.p + 16) == 0) {
+                    // erstes Stück: enthält die echte Dateigröße (die Größe im $FILE_NAME ist oft 0)
+                    ed.size = static_cast<i64>(U64(a.p + 48));
+                    std::uint16_t af = U16(a.p + 12);
+                    ed.compressed = (af & 0x0001) != 0;
+                    ed.encrypted = (af & 0x4000) != 0;
+                    if (ed.compressed) ed.compUnit = static_cast<std::uint32_t>(cs_ << U16(a.p + 34));
+                }
+                extData_.push_back(std::move(ed));
             }
         return;
     }
@@ -140,6 +176,7 @@ void NtfsVolume::parseRecord(std::uint64_t nr, std::uint8_t* rec, bool damaged) 
     std::uint64_t parentRef = 0;
     int bestNs = -1;
     bool haveData = false;
+    bool hasAttrList = false;
     std::uint32_t fileAttrs = 0;
     for (const Attr& a : list) {
         bool nonRes = a.p[8] != 0;
@@ -174,6 +211,9 @@ void NtfsVolume::parseRecord(std::uint64_t nr, std::uint8_t* rec, bool damaged) 
                     }
                 }
             }
+            break;
+        case 0x20:  // $ATTRIBUTE_LIST: Teile stehen in Erweiterungs-Datensätzen
+            hasAttrList = true;
             break;
         case 0x60:  // $VOLUME_NAME
             if (nr == 3 && vlen > 0) {
@@ -213,7 +253,7 @@ void NtfsVolume::parseRecord(std::uint64_t nr, std::uint8_t* rec, bool damaged) 
         bitmapSize_ = n.size;
     }
     if (nr < 24 && nr != 5) return;  // Systemdateien
-    if (n.name.empty()) return;
+    if (n.name.empty() && !hasAttrList) return;  // Name kommt sonst aus einem Erweiterungs-Datensatz
     if (nr == 5) {
         recs_[nr].node = root_;
         recs_[nr].seq = seq;
@@ -333,11 +373,41 @@ bool NtfsVolume::scan() {
     if (damagedRecords_)
         cat_.notes.push_back("NTFS: " + std::to_string(damagedRecords_) + " MFT-Einträge unlesbar (diese Dateien fehlen in der Liste).");
 
+    // Ausgelagerte Dateinamen übernehmen
+    {
+        std::vector<int> bestRank(recs_.size(), 0);
+        for (const auto& en : extNames_) {
+            if (en.base >= recs_.size() || recs_[en.base].node < 0 || recs_[en.base].node == root_) continue;
+            Node& n = cat_.nodes[static_cast<std::size_t>(recs_[en.base].node)];
+            if (!n.name.empty() && bestRank[en.base] == 0) bestRank[en.base] = 4;  // Name aus dem Basis-Datensatz behalten
+            if (en.rank > bestRank[en.base]) {
+                bestRank[en.base] = en.rank;
+                n.name = en.name;
+                recs_[en.base].parentRef = en.parentRef;
+            }
+        }
+        for (std::size_t nr = 0; nr < recs_.size(); ++nr) {
+            std::int32_t idx = recs_[nr].node;
+            if (idx >= 0 && idx != root_ && cat_.nodes[static_cast<std::size_t>(idx)].name.empty())
+                cat_.nodes[static_cast<std::size_t>(idx)].name = "Datei_" + std::to_string(nr);
+        }
+    }
+
     // Datenstücke aus Erweiterungs-Datensätzen anhängen
     for (auto& ed : extData_) {
-        if (ed.first >= recs_.size() || recs_[ed.first].node < 0 || recs_[ed.first].node == root_) continue;
-        Node& n = cat_.nodes[static_cast<std::size_t>(recs_[ed.first].node)];
-        n.extents.insert(n.extents.end(), ed.second.begin(), ed.second.end());
+        if (ed.base >= recs_.size() || recs_[ed.base].node < 0 || recs_[ed.base].node == root_) continue;
+        Node& n = cat_.nodes[static_cast<std::size_t>(recs_[ed.base].node)];
+        if (n.isDir()) continue;
+        if (ed.size >= 0) {
+            n.size = ed.size;
+            n.flags &= ~static_cast<std::uint32_t>(NodeTruncated);
+            if (ed.compressed) {
+                n.flags |= NodeCompressed;
+                n.compUnit = ed.compUnit;
+            }
+            if (ed.encrypted) n.flags |= NodeEncrypted;
+        }
+        n.extents.insert(n.extents.end(), ed.extents.begin(), ed.extents.end());
         std::sort(n.extents.begin(), n.extents.end(), [](const Extent& a, const Extent& b) { return a.fileOffset < b.fileOffset; });
     }
 
@@ -372,18 +442,18 @@ bool NtfsVolume::scan() {
             cat_.nodes[static_cast<std::size_t>(ri.node)].flags |= NodeDetached;
             continue;
         }
-        Node& n = cat_.nodes[static_cast<std::size_t>(ri.node)];
         if (parent < 0) {
             if (orphanDir < 0) {
                 Node od;
                 od.name = "Verwaiste Dateien (Ordner unbekannt)";
                 od.flags = NodeDir | NodeVirtual;
                 od.parent = root_;
-                orphanDir = cat_.add(od);
+                orphanDir = cat_.add(od);  // kann den Speicher der Knoten verschieben!
             }
             parent = orphanDir;
-            n.flags |= NodeOrphan;
+            cat_.nodes[static_cast<std::size_t>(ri.node)].flags |= NodeOrphan;
         }
+        Node& n = cat_.nodes[static_cast<std::size_t>(ri.node)];  // erst nach dem Anlegen holen
         n.parent = parent;
         if ((n.flags & NodeDeleted) && bm.valid && !n.isDir()) {
             for (const Extent& e : n.extents) {
@@ -420,12 +490,28 @@ bool NtfsVolume::scan() {
                 od.name = "Verwaiste Dateien (Ordner unbekannt)";
                 od.flags = NodeDir | NodeVirtual;
                 od.parent = root_;
-                orphanDir = cat_.add(od);
+                orphanDir = cat_.add(od);  // verschiebt evtl. den Speicher -> Referenz neu holen
             }
-            n.parent = orphanDir;
-            n.flags |= NodeOrphan;
+            Node& m = cat_.nodes[static_cast<std::size_t>(idx)];
+            m.parent = orphanDir;
+            m.flags |= NodeOrphan;
         }
-        cat_.nodes[static_cast<std::size_t>(n.parent)].children.push_back(idx);
+        cat_.nodes[static_cast<std::size_t>(cat_.nodes[static_cast<std::size_t>(idx)].parent)].children.push_back(idx);
+    }
+    // Alles unterhalb von Systemordnern ($Extend, $RmMetadata, $TxfLog ...) ebenfalls ausblenden
+    std::vector<std::int32_t> stack;
+    for (std::size_t nr = 0; nr < recs_.size(); ++nr) {
+        std::int32_t idx = recs_[nr].node;
+        if (idx >= 0 && idx != root_ && (cat_.nodes[static_cast<std::size_t>(idx)].flags & NodeDetached)) stack.push_back(idx);
+    }
+    while (!stack.empty()) {
+        std::int32_t i = stack.back();
+        stack.pop_back();
+        for (std::int32_t c : cat_.nodes[static_cast<std::size_t>(i)].children) {
+            if (cat_.nodes[static_cast<std::size_t>(c)].flags & NodeDetached) continue;
+            cat_.nodes[static_cast<std::size_t>(c)].flags |= NodeDetached;
+            stack.push_back(c);
+        }
     }
     return true;
 }

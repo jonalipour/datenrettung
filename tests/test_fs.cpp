@@ -189,6 +189,52 @@ static void TestCarve(const std::string& dir) {
     CHECK(files == static_cast<std::size_t>(expected));
 }
 
+// Regressionen aus Tests mit echten Datenträgern
+static void TestRegressions(const std::string& dir) {
+    std::printf("-- NTFS: Daten und Dateiname in Erweiterungs-Datensätzen (ntfs_attrlist.blk)\n");
+    {
+        MemSource src;
+        CHECK(src.load(dir + "/ntfs_attrlist.blk"));
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        bool found = false;
+        for (const Node& n : cat.nodes) {
+            if (n.name != "zerstueckelt.log") continue;
+            found = true;
+            CHECK(n.size == 1100000);
+            CHECK(n.extents.size() > 100);  // wirklich stark zerstückelt
+            std::string want;
+            for (int i = 0; want.size() < 1100000; ++i) {
+                char line[64];
+                std::snprintf(line, sizeof line, "Zeile %06d der stark zerstueckelten Datei\n", i);
+                want += line;
+            }
+            want.resize(1100000);
+            std::string got(static_cast<std::size_t>(n.size), '\0');
+            i64 bad = ExtractNode(src, n, [&](i64 off, const void* d, std::size_t len) {
+                std::memcpy(&got[static_cast<std::size_t>(off)], d, len);
+                return true;
+            });
+            CHECK(bad == 0 && got == want);
+        }
+        CHECK(found);
+        for (const Node& n : cat.nodes)  // keine Windows-Systemdateien in der Liste
+            if (!(n.flags & NodeDetached)) CHECK(n.name.empty() || n.name[0] != '$');
+    }
+    std::printf("-- Erweiterte Partition mit zwei logischen Laufwerken (extpart.blk)\n");
+    {
+        MemSource src;
+        CHECK(src.load(dir + "/extpart.blk"));
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        CHECK(cat.roots.size() == 4);
+        int files = 0;
+        for (const Node& n : cat.nodes)
+            if (!n.isDir() && n.name.rfind("p", 0) == 0 && n.name.find(".txt") != std::string::npos) ++files;
+        CHECK(files == 4);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string dir = argc > 1 ? argv[1] : "tests/data";
     TestImage(dir, "exfat_mbr.blk", "exFAT");
@@ -196,6 +242,7 @@ int main(int argc, char** argv) {
     TestImage(dir, "fat16.blk", "FAT16");
     TestImage(dir, "fat32.blk", "FAT32");
     TestCarve(dir);
+    TestRegressions(dir);
 
     // Kategorien
     CHECK(CategoryFromName("Urlaub.JPG") == CatImage);

@@ -536,19 +536,29 @@ void ScanMbr(Source& disk, i64 sectorSize, std::vector<Found>& out, bool& isGpt)
             continue;
         }
         if (type == 0x05 || type == 0x0F || type == 0x85) {
-            // erweiterte Partition: Kette der EBRs folgen
+            // erweiterte Partition: Kette der EBRs folgen (alle vier Einträge auswerten)
             i64 extBase = static_cast<i64>(start) * sectorSize;
             i64 ebr = extBase;
-            for (int guard = 0; guard < 128; ++guard) {
+            std::vector<i64> seenEbr;
+            for (int guard = 0; guard < 128 && ebr > 0; ++guard) {
+                if (std::find(seenEbr.begin(), seenEbr.end(), ebr) != seenEbr.end()) break;
+                seenEbr.push_back(ebr);
                 std::uint8_t b[512];
                 disk.read(ebr, b, sizeof b);
                 if (b[510] != 0x55 || b[511] != 0xAA) break;
-                const std::uint8_t* l = b + 446;
-                if (l[4] != 0 && U32(l + 8) != 0)
-                    ProbeVolume(disk, ebr + static_cast<i64>(U32(l + 8)) * sectorSize, static_cast<i64>(U32(l + 12)) * sectorSize, out);
-                const std::uint8_t* n = b + 446 + 16;
-                if (n[4] == 0 || U32(n + 8) == 0) break;
-                ebr = extBase + static_cast<i64>(U32(n + 8)) * sectorSize;
+                i64 next = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const std::uint8_t* l = b + 446 + 16 * k;
+                    std::uint8_t lt = l[4];
+                    if (lt == 0 || U32(l + 8) == 0) continue;
+                    if (lt == 0x05 || lt == 0x0F || lt == 0x85) {
+                        if (!next) next = extBase + static_cast<i64>(U32(l + 8)) * sectorSize;
+                    } else {
+                        ProbeVolume(disk, ebr + static_cast<i64>(U32(l + 8)) * sectorSize, static_cast<i64>(U32(l + 12)) * sectorSize,
+                                    out);
+                    }
+                }
+                ebr = next;
             }
             continue;
         }
