@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <unordered_set>
 
 #include "fs_internal.h"
 
@@ -542,10 +541,15 @@ std::string Name(const Hit& h, i64 offset, Category cat) {
 
 bool CarveDisk(Source& disk, const rescue::RangeMap* missing, Catalog& cat,
                const std::function<bool(i64 done, i64 total, std::size_t found)>& progress) {
-    // Dateien, die das Dateisystem schon kennt, nicht doppelt aufführen
-    std::unordered_set<i64> known;
-    for (const auto& n : cat.nodes)
-        if (!n.isDir() && !n.extents.empty() && n.extents[0].diskOffset >= 0) known.insert(n.extents[0].diskOffset);
+    // Bereiche von Dateien, die das Dateisystem schon kennt, auslassen – sonst tauchen
+    // Fotos doppelt auf, dazu ihre eingebetteten Vorschaubilder als eigene Funde.
+    // Überschriebene gelöschte Dateien zählen nicht: dort liegen jetzt andere Daten.
+    rescue::RangeMap owned;
+    for (const auto& n : cat.nodes) {
+        if (n.isDir() || (n.flags & NodeOverwritten)) continue;
+        for (const auto& e : n.extents)
+            if (e.diskOffset >= 0 && e.length > 0) owned.add(e.diskOffset, e.diskOffset + e.length);
+    }
 
     Node root;
     root.name = "Tiefensuche (Dateien ohne Namen)";
@@ -585,7 +589,7 @@ bool CarveDisk(Source& disk, const rescue::RangeMap* missing, Catalog& cat,
             Sig s = Match(buf.data() + o, ext);
             if (s == Sig::None) continue;
             i64 abs = pos + o;
-            if (known.count(abs)) continue;
+            if (owned.contains(abs)) continue;
             Hit h;
             h.ext = ext;
             Cursor c(disk, abs, total - abs);

@@ -55,6 +55,9 @@ public:
         return n;
     }
     i64 size() const override { return static_cast<i64>(data_.size()); }
+    void poke(i64 off, const void* d, std::size_t len) {
+        std::memcpy(&data_[static_cast<std::size_t>(off)], d, len);
+    }
 
 private:
     std::vector<std::uint8_t> data_;
@@ -220,6 +223,37 @@ static void TestRegressions(const std::string& dir) {
         CHECK(found);
         for (const Node& n : cat.nodes)  // keine Windows-Systemdateien in der Liste
             if (!(n.flags & NodeDetached)) CHECK(n.name.empty() || n.name[0] != '$');
+    }
+    std::printf("-- Tiefensuche: keine Funde innerhalb bekannter Dateien (fat32.blk)\n");
+    {
+        // Kamera-Fotos tragen ein eingebettetes Vorschaubild (eigenes JPEG). Das darf
+        // nicht als zusätzlicher Fund auftauchen, wenn das Foto schon bekannt ist.
+        MemSource src;
+        CHECK(src.load(dir + "/fat32.blk"));
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        i64 inner = -1;
+        for (const Node& n : cat.nodes)
+            if (!n.isDir() && !(n.flags & NodeDeleted) && n.size > 100000 && !n.extents.empty() &&
+                n.extents[0].length >= 8192)
+                inner = n.extents[0].diskOffset + 4096;
+        CHECK(inner > 0);
+        const std::uint8_t jpg[] = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9};
+        std::vector<std::uint8_t> blk(600, 0);
+        std::memcpy(blk.data(), jpg, sizeof jpg);
+        if (inner > 0) src.poke(inner, blk.data(), blk.size());
+        // freier Bereich am Ende: dieser Fund muss bleiben
+        i64 freeOff = (src.size() / 512 - 64) * 512;
+        src.poke(freeOff, blk.data(), blk.size());
+        CHECK(CarveDisk(src, nullptr, cat, nullptr));
+        bool innerHit = false, freeHit = false;
+        for (const Node& n : cat.nodes) {
+            if (n.isDir() || n.extents.empty() || n.name.find("Sektor") == std::string::npos) continue;
+            if (n.extents[0].diskOffset == inner) innerHit = true;
+            if (n.extents[0].diskOffset == freeOff) freeHit = true;
+        }
+        CHECK(!innerHit);
+        CHECK(freeHit);
     }
     std::printf("-- Erweiterte Partition mit zwei logischen Laufwerken (extpart.blk)\n");
     {

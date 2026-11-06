@@ -1,8 +1,10 @@
 // Prüfwerkzeug: Abbild einlesen, auflisten, Dateien wiederherstellen.
 //   fs_tool <abbild> list
 //   fs_tool <abbild> extract <zielordner> [--deleted]
+//   fs_tool <abbild> carve | carve-extract <zielordner>   (Tiefensuche)
 //   fs_tool <abbild> ... [--map <abbild.rettung-map>]
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstring>
@@ -65,6 +67,25 @@ int main(int argc, char** argv) {
     for (auto& n : cat.notes) std::printf("# %s\n", n.c_str());
 
     std::string mode = argv[2];
+    if (mode == "carve-extract" && argc >= 4) {
+        // Tiefensuche und alle Funde (auch aus dem Dateisystem) in einen Ordner schreiben
+        CarveDisk(src, nullptr, cat, nullptr);
+        std::string out = argv[3];
+        MakeDirs(out);
+        int k = 0;
+        for (const Node& n : cat.nodes) {
+            if (n.isDir() || (n.flags & NodeDetached)) continue;
+            std::string full = out + "/" + std::to_string(k++) + "_" + n.name;
+            std::FILE* f = std::fopen(full.c_str(), "wb");
+            if (!f) continue;
+            ExtractNode(src, n, [&](i64 off, const void* d, std::size_t len) {
+                fseeko(f, off, SEEK_SET);
+                return std::fwrite(d, 1, len, f) == len;
+            });
+            std::fclose(f);
+        }
+        return 0;
+    }
     if (mode == "carve") {
         CarveDisk(src, missing.empty() ? nullptr : &missing, cat, nullptr);
         std::size_t n = 0;
