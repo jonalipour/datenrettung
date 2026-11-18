@@ -188,7 +188,7 @@ bool ReadBitLockerInfo(Source& disk, i64 volOffset, BitLockerInfo& info, std::st
     for (int pass = 0; pass < 3; ++pass) {
         i64 o = offs[pass];
         if (o <= 0 || o > (i64(1) << 50)) continue;
-        std::fill(blk.begin(), blk.end(), 0);
+        std::fill(blk.begin(), blk.end(), std::uint8_t{0});
         i64 bad = disk.read(volOffset + o, blk.data(), blk.size());
         BitLockerInfo cand = info;
         if (!ParseMetadata(blk.data(), blk.size(), cand, &lastWhy)) continue;
@@ -370,8 +370,8 @@ std::shared_ptr<BitLockerKey> UnlockBitLocker(const BitLockerInfo& info, const s
     case 0x8005: ok = fvek.size() >= 64 && key->k1.setKey(fvek.data(), 32) && key->k2.setKey(fvek.data() + 32, 32); break;
     default: break;
     }
-    std::fill(fvek.begin(), fvek.end(), 0);
-    std::fill(vmk.begin(), vmk.end(), 0);
+    std::fill(fvek.begin(), fvek.end(), std::uint8_t{0});
+    std::fill(vmk.begin(), vmk.end(), std::uint8_t{0});
     if (!ok) {
         if (why) *why = "Verschlüsselungsverfahren wird nicht unterstützt";
         return nullptr;

@@ -13,6 +13,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <functional>
 #include <cstdio>
@@ -881,7 +882,7 @@ void LoadPreview() {
     if (g->s.explore && !loaded && !g->s.finished && !n.isDir() && st != FState::Unreadable && st != FState::DelOverwritten) {
         // Explorer: Datei für die Vorschau gezielt vom Datenträger holen
         std::string nm = n.name;
-        std::transform(nm.begin(), nm.end(), nm.begin(), ::tolower);
+        for (auto& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         bool textLike = false;
         for (const char* e : {".txt", ".csv", ".md", ".xml", ".json", ".html", ".htm", ".log", ".ini", ".vcf", ".ics", ".eml"})
             if (nm.size() >= std::strlen(e) && nm.compare(nm.size() - std::strlen(e), std::strlen(e), e) == 0) textLike = true;
@@ -904,7 +905,7 @@ void LoadPreview() {
         }
     } else if (readable && (n.category == fsr::CatDocument || n.category == fsr::CatOther) && n.size > 0) {
         std::string nm = n.name;
-        std::transform(nm.begin(), nm.end(), nm.begin(), ::tolower);
+        for (auto& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         bool isText = false;
         for (const char* e : {".txt", ".csv", ".md", ".xml", ".json", ".html", ".htm", ".log", ".ini", ".vcf", ".ics", ".eml"})
             if (nm.size() >= std::strlen(e) && nm.compare(nm.size() - std::strlen(e), std::strlen(e), e) == 0) isText = true;
@@ -2143,7 +2144,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (size_t r = 0; r < rows.size(); ++r) rows[r] = static_cast<int>(r);
             ToggleRows(rows, true);
         } else if (id == ID_SEL_NONE && g->s.cat) {
-            std::fill(g->s.sel.begin(), g->s.sel.end(), 0);
+            std::fill(g->s.sel.begin(), g->s.sel.end(), std::uint8_t{0});
             InvalidateRect(g->list, nullptr, FALSE);
             UpdateSelectionUi();
         } else if (id == ID_PRIORITY && g->s.cat) {
@@ -2255,13 +2256,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(g->cancel, SW_HIDE);
         Relayout();
         UpdateSelectionUi();
-        std::wstring msg = r->error.empty() ? L"" : r->error + L"\n\n";
-        msg += FmtNum(static_cast<std::size_t>(r->ok)) + L" Dateien intakt wiederhergestellt.\n";
-        if (r->damaged) msg += FmtNum(static_cast<std::size_t>(r->damaged)) + L" Dateien beschädigt (Liste im Wiederherstellungsbericht).\n";
-        if (r->failed) msg += FmtNum(static_cast<std::size_t>(r->failed)) + L" Dateien konnten nicht geschrieben werden.\n";
-        if (g->cancelRestore) msg += L"\nVom Benutzer abgebrochen.\n";
-        msg += L"\nZielordner jetzt öffnen?";
-        if (MessageBoxW(hwnd, msg.c_str(), L"Wiederherstellung beendet", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+        std::wstring text = r->error.empty() ? L"" : r->error + L"\n\n";
+        text += FmtNum(static_cast<std::size_t>(r->ok)) + L" Dateien intakt wiederhergestellt.\n";
+        if (r->damaged) text += FmtNum(static_cast<std::size_t>(r->damaged)) + L" Dateien beschädigt (Liste im Wiederherstellungsbericht).\n";
+        if (r->failed) text += FmtNum(static_cast<std::size_t>(r->failed)) + L" Dateien konnten nicht geschrieben werden.\n";
+        if (g->cancelRestore) text += L"\nVom Benutzer abgebrochen.\n";
+        text += L"\nZielordner jetzt öffnen?";
+        if (MessageBoxW(hwnd, text.c_str(), L"Wiederherstellung beendet", MB_YESNO | MB_ICONINFORMATION) == IDYES)
             ShellExecuteW(hwnd, L"open", r->target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         delete r;
         return 0;

@@ -25,6 +25,8 @@ if(WIN32)
     if(MSVC)
         target_compile_options(sector_rescue_gui PRIVATE /W4 /utf-8)
         target_compile_options(rescue_core PRIVATE /W4 /utf-8)
+        # fopen/sscanf werden hier sicher benutzt (feste Puffergrößen) – Hinweis abschalten
+        target_compile_definitions(rescue_core PRIVATE _CRT_SECURE_NO_WARNINGS)
         set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT sector_rescue_gui)
     else()
         target_link_options(sector_rescue_gui PRIVATE -municode -static)
