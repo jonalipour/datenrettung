@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 
+#include "../src/fs/bitlocker.h"
 #include "../src/fs/catalog.h"
 
 using namespace fsr;
@@ -269,6 +270,135 @@ static void TestRegressions(const std::string& dir) {
     }
 }
 
+static std::string HexBytes(const std::uint8_t* p, int n) {
+    std::string r;
+    char b[3];
+    for (int i = 0; i < n; ++i) {
+        std::snprintf(b, sizeof b, "%02x", p[i]);
+        r += b;
+    }
+    return r;
+}
+
+static std::uint64_t Fnv(Source& src, const Node& n) {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    ExtractNode(src, n, [&](i64, const void* d, std::size_t len) {
+        const auto* p = static_cast<const std::uint8_t*>(d);
+        for (std::size_t i = 0; i < len; ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+        return true;
+    });
+    return h;
+}
+
+// BitLocker: Krypto-Bausteine, Laufwerk nach "clean" finden, entsperren, Dateien lesen
+static void TestBitLocker(const std::string& dir) {
+    std::printf("-- Krypto (FIPS-197, SHA-256, IEEE 1619)\n");
+    {
+        std::uint8_t k[32], pt[16], o[16];
+        for (int i = 0; i < 32; ++i) k[i] = static_cast<std::uint8_t>(i);
+        for (int i = 0; i < 16; ++i) pt[i] = static_cast<std::uint8_t>(i * 0x11);
+        Aes a;
+        CHECK(a.setKey(k, 16));
+        a.encrypt(pt, o);
+        CHECK(HexBytes(o, 16) == "69c4e0d86a7b0430d8cdb78070b4c55a");
+        a.decrypt(o, o);
+        CHECK(std::memcmp(o, pt, 16) == 0);
+        CHECK(a.setKey(k, 32));
+        a.encrypt(pt, o);
+        CHECK(HexBytes(o, 16) == "8ea2b7ca516745bfeafc49904b496089");
+        a.decrypt(o, o);
+        CHECK(std::memcmp(o, pt, 16) == 0);
+        Sha256 h;
+        h.update("abc", 3);
+        std::uint8_t d[32];
+        h.final(d);
+        CHECK(HexBytes(d, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::uint8_t z[16] = {};
+        Aes x1, x2;
+        x1.setKey(z, 16);
+        x2.setKey(z, 16);
+        std::uint8_t c[32] = {0x91, 0x7c, 0xf6, 0x9e, 0xbd, 0x68, 0xb2, 0xec, 0x9b, 0x9f, 0xe9, 0xa3, 0xea, 0xdd, 0xa6, 0x92,
+                              0xcd, 0x43, 0xd2, 0xf5, 0x95, 0x98, 0xed, 0x85, 0x8c, 0x02, 0xc2, 0x65, 0x2f, 0xbf, 0x92, 0x2e};
+        XtsDecryptSector(x1, x2, 0, c, 32);
+        CHECK(HexBytes(c, 32) == std::string(64, '0'));
+        std::uint8_t rk[16];
+        CHECK(ParseRecoveryKey("235818-357951-253979-013365-241120-245575-342914-591910", rk));
+        CHECK(ParseRecoveryKey("235818 357951 253979 013365 241120 245575 342914 591910", rk));
+        CHECK(!ParseRecoveryKey("235818-357951-253979-013365-241120-245575-342914-591911", rk));
+    }
+    std::printf("-- BitLocker nach \"clean\" (bitlocker_clean.blk)\n");
+    MemSource src;
+    if (!src.load(dir + "/bitlocker_clean.blk")) {
+        std::printf("FEHLER: bitlocker_clean.blk fehlt\n");
+        ++g_fail;
+        return;
+    }
+    const std::string rp = "235818-357951-253979-013365-241120-245575-342914-591910";
+    {
+        // ohne Schlüssel: beide Partitionen ohne Tabelle gefunden, BitLocker als gesperrt gemeldet
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        CHECK(cat.roots.size() == 2);
+        CHECK(cat.locked.size() == 1);
+        if (!cat.locked.empty()) {
+            CHECK(cat.locked[0].offset == 16 * 1024 * 1024);
+            CHECK(cat.locked[0].recoveryKey && cat.locked[0].password);
+            CHECK(cat.nodes[static_cast<std::size_t>(cat.locked[0].root)].flags & NodeLocked);
+        }
+        CHECK(cat.fileCount() == 1);  // nur zweite.txt auf der FAT-Partition
+    }
+    BitLockerInfo info;
+    std::string why;
+    CHECK(ReadBitLockerInfo(src, 16 * 1024 * 1024, info, &why));
+    CHECK(info.method == 0x8004 && info.volumeSize == 104857600);
+    CHECK(!UnlockBitLocker(info, "falsches Kennwort", &why) && why.find("passt nicht") != std::string::npos);
+    CHECK(!UnlockBitLocker(info, "235818-357951-253979-013365-241120-245575-342914-591911", &why) &&
+          why.find("Block 8") != std::string::npos);
+    CHECK(UnlockBitLocker(info, "anaconda", &why) != nullptr);  // Kennwort-Schutz
+    {
+        // mit Wiederherstellungsschlüssel: Dateien bitgenau, auch die gelöschte
+        AddBitLockerSecret(rp);
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        CHECK(cat.locked.empty());
+        std::ifstream ex(dir + "/bitlocker_expected.txt");
+        std::string line;
+        int expected = 0, matched = 0;
+        while (std::getline(ex, line)) {
+            std::size_t t1 = line.find('\t'), t2 = line.rfind('\t');
+            if (t1 == std::string::npos || t2 == t1) continue;
+            std::string rel = line.substr(0, t1);
+            long long size = std::stoll(line.substr(t1 + 1, t2 - t1 - 1));
+            std::string hash = line.substr(t2 + 1);
+            ++expected;
+            for (std::size_t i = 0; i < cat.nodes.size(); ++i) {
+                std::string p = cat.path(static_cast<std::int32_t>(i));
+                if (p.size() < rel.size() || p.compare(p.size() - rel.size(), rel.size(), rel) != 0) continue;
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(Fnv(src, cat.nodes[i])));
+                if (cat.nodes[i].size == size && hash == hx) ++matched;
+                else std::printf("  falscher Inhalt: %s\n", rel.c_str());
+            }
+        }
+        CHECK(expected == 3 && matched == expected);
+        bool deleted = false;
+        for (const Node& n : cat.nodes)
+            if (n.name == "gelöscht.txt" && (n.flags & NodeDeleted)) {
+                std::string got;
+                ExtractNode(src, n, [&](i64, const void* d, std::size_t len) {
+                    got.append(static_cast<const char*>(d), len);
+                    return true;
+                });
+                deleted = got.rfind("Diese Datei wird gelöscht\n", 0) == 0 && got.size() == 8100;
+            }
+        CHECK(deleted);
+        // Rohdaten bleiben verschlüsselt: ohne Entschlüsselung kein NTFS-Bootsektor im Abbild
+        std::uint8_t raw[512];
+        src.read(16 * 1024 * 1024, raw, sizeof raw);
+        CHECK(std::memcmp(raw + 3, "-FVE-FS-", 8) == 0);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string dir = argc > 1 ? argv[1] : "tests/data";
     TestImage(dir, "exfat_mbr.blk", "exFAT");
@@ -277,6 +407,7 @@ int main(int argc, char** argv) {
     TestImage(dir, "fat32.blk", "FAT32");
     TestCarve(dir);
     TestRegressions(dir);
+    TestBitLocker(dir);
 
     // Kategorien
     CHECK(CategoryFromName("Urlaub.JPG") == CatImage);

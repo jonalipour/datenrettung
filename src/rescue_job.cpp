@@ -200,7 +200,7 @@ public:
         const i64 g = 64 * 1024;
         i64 a = (off / g) * g, z = std::min(size_, ((end + g - 1) / g) * g);
         // jeden fehlenden Bereich nur einmal versuchen (defekte Stellen nicht mehrfach quälen)
-        if (result == PassResult::Done && map_.bytesIn(a, z) > tried_.bytesIn(a, z) && hasUntried(a, z)) fetch(a, z);
+        if (result == PassResult::Done && hasUntried(a, z)) fetch(a, z);
         readImage(off, b, static_cast<std::size_t>(end - off));
         i64 bad = static_cast<i64>(len) - (end - off);
         map_.forEachIn(off, end, [&](i64 s, i64 e) {
@@ -219,8 +219,11 @@ private:
         return found;
     }
     void fetch(i64 a, i64 z) {
-        tried_.add(a, z);
+        // nur das holen, was noch nie versucht wurde; schon versuchte (defekte) Stellen bleiben fehlend
         RangeMap part = map_.slice(a, z);
+        tried_.forEachIn(a, z, [&](i64 s, i64 e) { part.remove(s, e); });
+        const RangeMap untried = part;
+        tried_.add(a, z);
         PassResult r = rescue::copyPass(r_, w_, part, cfg_, hooks_);
         if (r == PassResult::Done && !part.empty()) r = rescue::trimPass(r_, w_, part, cfg_, hooks_);
         if (r == PassResult::Done && !part.empty()) r = rescue::scrapePass(r_, w_, part, cfg_, hooks_);
@@ -231,7 +234,10 @@ private:
             r = rescue::scrapePass(r_, w_, part, cfg_, hooks_);
             r_.setTimeout(old);
         }
-        map_.assignRange(a, z, part);
+        RangeMap now = map_.slice(a, z);
+        untried.forEachIn(a, z, [&](i64 s, i64 e) { now.remove(s, e); });
+        part.forEachIn(a, z, [&](i64 s, i64 e) { now.add(s, e); });
+        map_.assignRange(a, z, now);
         if (r != PassResult::Done) result = r;
     }
     void readImage(i64 off, std::uint8_t* b, std::size_t len) {
@@ -300,8 +306,10 @@ private:
     bool folderMode_ = false;
     std::shared_ptr<LiveState> live_;
     ULONGLONG lastPublish_ = 0;
+    std::uint64_t rescanHandled_ = 0;
     void publish(const RangeMap& map, bool force);
-    PassResult deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks);
+    PassResult deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks,
+                          const std::function<PassResult()>& rescan);
     void LogCatalog(const fsr::Catalog& c);
     void scanExistingImage(const std::wstring& image, i64 size);
     void scanFileSystems(WinReader& r, rescue::Writer& w, RangeMap& map, i64 size, const std::wstring& image,
@@ -446,7 +454,8 @@ void Runner::scanFileSystems(WinReader& r, rescue::Writer& w, RangeMap& map, i64
     if (cb_.catalogReady) cb_.catalogReady();
 }
 
-PassResult Runner::deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks) {
+PassResult Runner::deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& map, i64 size, const rescue::Hooks& hooks,
+                              const std::function<PassResult()>& rescan) {
     rescue::CopyState cst;
     i64 cursor = 0;
     const i64 chunk = i64(64) << 20;
@@ -458,6 +467,27 @@ PassResult Runner::deviceCopy(rescue::Reader& r, rescue::Writer& w, RangeMap& ma
         ui(true);
     }
     while (!stopped()) {
+        // 0) Dateisysteme neu einlesen, wenn die Oberfläche das verlangt (BitLocker entsperrt)
+        if (live_ && rescan) {
+            std::uint64_t want;
+            {
+                std::lock_guard<std::mutex> lock(live_->mu);
+                want = live_->rescanSeq;
+            }
+            if (want > rescanHandled_) {
+                rescanHandled_ = want;
+                Log(L"Schlüssel eingegeben – lese die Dateisysteme neu ein ...");
+                PassResult rr = rescan();
+                {
+                    std::lock_guard<std::mutex> lock(live_->mu);
+                    live_->rescanDoneSeq = std::max(live_->rescanDoneSeq, want);
+                    ++live_->version;
+                }
+                if (rr != PassResult::Done) return rr;
+                status_ = normalStatus;
+                ui(true);
+            }
+        }
         // 1) vom Benutzer angeforderte Dateien (Vorrang / Vorschau / Wiederherstellen)
         std::vector<std::pair<i64, i64>> prio;
         std::uint64_t seq = 0;
@@ -813,7 +843,11 @@ Outcome Runner::processFile(FileTask& t, RangeMap& map, int phase) {
             if (res == PassResult::Done) {
                 status_ = L"Phase 1 – Kopieren: " + shown + L" (" + FormatBytes(size) + L")";
                 ui(true);
-                res = deviceCopy(*reader, w, map, size, hooks);
+                res = deviceCopy(*reader, w, map, size, hooks, [&] {
+                    PassResult rr = PassResult::Done;
+                    scanFileSystems(*reader, w, map, size, t.dst, hooks, rr);
+                    return rr;
+                });
             }
         } else if (phase == 1) {
             res = rescue::copyPass(*reader, w, map, rc_, hooks);

@@ -2,7 +2,9 @@
 #include <cctype>
 #include <cstdio>
 #include <map>
+#include <mutex>
 
+#include "bitlocker.h"
 #include "fs_internal.h"
 
 namespace fsr {
@@ -193,8 +195,11 @@ std::size_t Catalog::fileCount() const {
 
 // ================================================================ Lesen von Dateien
 
-i64 ExtractNode(Source& disk, const Node& n, const std::function<bool(i64, const void*, std::size_t)>& write) {
+i64 ExtractNode(Source& raw, const Node& n, const std::function<bool(i64, const void*, std::size_t)>& write) {
     if (n.isDir()) return 0;
+    // Dateien in entsperrten BitLocker-Laufwerken beim Lesen entschlüsseln
+    DecryptView view(raw);
+    Source& disk = view.source();
     if (!n.resident.empty() || (n.extents.empty() && n.size <= 0)) {
         std::size_t len = static_cast<std::size_t>(std::min<i64>(n.size, static_cast<i64>(n.resident.size())));
         if (len > 0 && !write(0, n.resident.data(), len)) return -1;
@@ -244,6 +249,15 @@ i64 ExtractNode(Source& disk, const Node& n, const std::function<bool(i64, const
     }
     if (covered < n.size) bad += n.size - covered;  // Teile ohne bekannte Lage
     return bad;
+}
+
+void AppendReadRanges(const Node& n, std::vector<std::pair<i64, i64>>& out) {
+    const i64 g = 4096;
+    for (const Extent& e : n.extents)
+        if (e.diskOffset >= 0 && e.fileOffset < n.size) {
+            i64 a = e.diskOffset, z = e.diskOffset + std::min(e.length, n.size - e.fileOffset);
+            out.emplace_back(a / g * g, (z + g - 1) / g * g);
+        }
 }
 
 i64 BytesInRanges(const Node& n, const rescue::RangeMap& ranges) {
@@ -463,6 +477,10 @@ std::string FormatSize(i64 b) {
 // ================================================================ Partitionen
 
 FsType DetectFs(const std::uint8_t* s, i64* volBytes) {
+    if (IsBitLockerBootSector(s)) {  // vor FAT prüfen: BitLocker To Go sieht aus wie FAT
+        if (volBytes) *volBytes = 0;  // Größe steht in den BitLocker-Verwaltungsdaten
+        return FsType::BitLocker;
+    }
     if (std::memcmp(s + 3, "NTFS    ", 8) == 0) {
         std::uint16_t bps = U16(s + 11);
         if (bps >= 256 && bps <= 4096) {
@@ -506,6 +524,7 @@ const char* FsName(FsType t) {
     case FsType::Fat: return "FAT";
     case FsType::ExFat: return "exFAT";
     case FsType::Ntfs: return "NTFS";
+    case FsType::BitLocker: return "BitLocker";
     default: return "?";
     }
 }
@@ -518,6 +537,13 @@ void ProbeVolume(Source& disk, i64 off, i64 tableLen, std::vector<Found>& out) {
     if (t == FsType::Unknown) return;
     for (const auto& f : out)
         if (f.offset == off) return;
+    if (t == FsType::BitLocker) {
+        // Größe: laut Partitionstabelle, sonst laut BitLocker (bei halb verschlüsselten Laufwerken kleiner)
+        BitLockerInfo info;
+        if (tableLen > 0) len = tableLen;
+        else if (ReadBitLockerInfo(disk, off, info, nullptr)) len = info.volumeSize;
+        if (len <= 0) len = disk.size() - off;
+    }
     if (len <= 0 || (tableLen > 0 && len > tableLen + 1024 * 1024)) len = tableLen > 0 ? tableLen : len;
     out.push_back(Found{off, len, t});
 }
@@ -592,6 +618,105 @@ void ScanGpt(Source& disk, i64 sectorSize, std::vector<Found>& out) {
 
 }  // namespace
 
+// Gefundenes BitLocker-Volume: mit bekanntem Schlüssel entschlüsselt einlesen, sonst als
+// gesperrt anzeigen (das Abbild bleibt in jedem Fall verschlüsselt).
+bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, const ScanProgress& progress) {
+    BitLockerInfo info;
+    std::string why;
+    Node root;
+    root.flags = NodeDir | NodeVolume;
+    const std::string label = "Partition " + std::to_string(nr) + " (BitLocker";
+    if (!ReadBitLockerInfo(disk, offset, info, &why)) {
+        root.name = label + ", " + FormatSize(len) + ") – Verwaltungsdaten beschädigt";
+        root.flags |= NodeLocked;
+        cat.add(root);
+        cat.notes.push_back("BitLocker-Laufwerk bei " + FormatSize(offset) + " gefunden, aber nicht lesbar: " + why + ".");
+        return true;
+    }
+    if (info.volumeSize <= 0) info.volumeSize = len;
+    std::shared_ptr<const BitLockerKey> key;
+    for (const auto& k : BitLockerKeys()) {
+        if (k->info.guid != info.guid) continue;
+        if (k->info.volOffset == offset) {
+            key = k;
+        } else {  // dasselbe Laufwerk an anderer Stelle (anderes Abbild, verschobene Partition)
+            auto moved = std::make_shared<BitLockerKey>(*k);
+            moved->info.volOffset = offset;
+            AddBitLockerKey(moved);
+            key = moved;
+        }
+        break;
+    }
+    if (!key) {
+        // angehaltenes BitLocker (Klartext-Schlüssel) oder bereits eingegebene Schlüssel
+        static std::mutex failMu;
+        static std::vector<std::string> failed;  // GUID + Eingabe, die nicht passte
+        std::vector<std::string> tries = {""};
+        for (auto& sec : BitLockerSecrets()) tries.push_back(sec);
+        for (const auto& sec : tries) {
+            std::string tag = info.guid + "\n" + sec;
+            {
+                std::lock_guard<std::mutex> lock(failMu);
+                if (std::find(failed.begin(), failed.end(), tag) != failed.end()) continue;
+            }
+            if (sec.empty() && !info.hasProtector(0x0000)) continue;
+            if (progress && !sec.empty()) progress("Prüfe BitLocker-Schlüssel ...", cat.fileCount());
+            auto k = UnlockBitLocker(info, sec, nullptr);
+            if (k) {
+                AddBitLockerKey(k);
+                key = k;
+                if (sec.empty())
+                    cat.notes.push_back("BitLocker ist auf diesem Laufwerk angehalten – entsperrt ohne Schlüssel.");
+                break;
+            }
+            std::lock_guard<std::mutex> lock(failMu);
+            failed.push_back(tag);
+        }
+    }
+    if (!key) {
+        root.name = label + ", " + FormatSize(info.volumeSize) + ") – gesperrt";
+        root.flags |= NodeLocked;
+        std::int32_t r = cat.add(root);
+        LockedVolume lv;
+        lv.root = r;
+        lv.offset = offset;
+        lv.size = info.volumeSize;
+        lv.guid = info.guid;
+        lv.description = info.description;
+        lv.method = info.methodName();
+        lv.recoveryKey = info.hasProtector(0x0800);
+        lv.password = info.hasProtector(0x2000);
+        lv.tpm = info.hasProtector(0x0100) || info.hasProtector(0x0500) || info.hasProtector(0x0200);
+        cat.locked.push_back(lv);
+        std::string n = "BitLocker-verschlüsseltes Laufwerk gefunden (" + FormatSize(info.volumeSize) + ", " +
+                        info.methodName();
+        if (!info.description.empty()) n += ", „" + info.description + "“";
+        n += "). Zum Öffnen wird der Wiederherstellungsschlüssel (48 Ziffern) oder das Kennwort gebraucht.";
+        cat.notes.push_back(n);
+        return true;
+    }
+    DecryptSource dec(disk);
+    std::uint8_t s[512];
+    dec.read(offset, s, sizeof s);
+    i64 innerLen = 0;
+    FsType inner = DetectFs(s, &innerLen);
+    i64 volLen = std::min(len, std::max<i64>(0, disk.size() - offset));
+    if (volLen <= 0) volLen = len;
+    root.name = "Partition " + std::to_string(nr) + " (" +
+                (inner == FsType::Unknown || inner == FsType::BitLocker ? std::string("?") : std::string(FsName(inner))) +
+                ", " + FormatSize(info.volumeSize) + ", BitLocker entsperrt)";
+    std::int32_t r = cat.add(root);
+    switch (inner) {
+    case FsType::Fat: return ScanFat(dec, offset, volLen, cat, r, progress);
+    case FsType::ExFat: return ScanExFat(dec, offset, volLen, cat, r, progress);
+    case FsType::Ntfs: return ScanNtfs(dec, offset, volLen, cat, r, progress);
+    default:
+        cat.notes.push_back("BitLocker entsperrt, aber das Dateisystem darin ist nicht erkennbar (Anfang beschädigt?). "
+                            "Die Tiefensuche durchsucht den entschlüsselten Inhalt.");
+        return true;
+    }
+}
+
 bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
     if (progress && !progress("Suche Partitionen ...", 0)) return false;
     std::vector<Found> found;
@@ -610,17 +735,41 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
     }
     if (found.empty()) {
         // Partitionstabelle defekt: an üblichen Startpositionen nach Bootsektoren suchen
+        // (z.B. nach "clean" in diskpart oder einer versehentlichen Neu-Initialisierung)
         cat.notes.push_back("Keine gültige Partitionstabelle – suche Dateisysteme an üblichen Positionen.");
-        std::vector<i64> offsets = {63 * 512, 128 * 512, 2048 * 512};
-        for (i64 mb = 2; mb <= 256; ++mb) offsets.push_back(mb * 1024 * 1024);
+        const i64 mb = 1024 * 1024;
+        std::vector<i64> offsets = {63 * 512, 128 * 512, 2048 * 512, 34 * 512};
+        for (i64 m = 2; m <= 256; ++m) offsets.push_back(m * mb);
         for (i64 o : offsets)
             if (o < disk.size()) ProbeVolume(disk, o, 0, found);
+        // weitere Partitionen direkt hinter den gefundenen
+        for (std::size_t i = 0; i < found.size() && i < 64; ++i) {
+            if (progress && !progress("Suche weitere Partitionen ...", 0)) return false;
+            const i64 end = found[i].offset + found[i].length;
+            if (found[i].length <= 0 || end >= disk.size()) continue;
+            std::vector<i64> next = {end};
+            const i64 a = (end + mb - 1) / mb * mb;
+            for (i64 k = 0; k <= 256; ++k) next.push_back(a + k * mb);
+            std::size_t before = found.size();
+            for (i64 o : next) {
+                if (o >= disk.size()) break;
+                ProbeVolume(disk, o, 0, found);
+                if (found.size() > before) break;  // Nachfolger gefunden – von dort weitersuchen
+            }
+        }
+        if (!found.empty())
+            cat.notes.push_back("Partitionen ohne Partitionstabelle gefunden: " + std::to_string(found.size()) +
+                                ". Die Dateien lassen sich trotzdem öffnen und kopieren.");
     }
     std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.offset < b.offset; });
 
     int nr = 0;
     for (const auto& f : found) {
         ++nr;
+        if (f.type == FsType::BitLocker) {
+            if (!ScanBitLocker(disk, f.offset, f.length, nr, cat, progress)) return false;
+            continue;
+        }
         Node root;
         root.name = "Partition " + std::to_string(nr) + " (" + FsName(f.type) + ", " + FormatSize(f.length) + ")";
         root.flags = NodeDir | NodeVolume;
@@ -636,12 +785,12 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
         }
         if (!ok) return false;
     }
-    if (found.empty()) cat.notes.push_back("Kein bekanntes Dateisystem (FAT, exFAT, NTFS) gefunden.");
+    if (found.empty()) cat.notes.push_back("Kein bekanntes Dateisystem (FAT, exFAT, NTFS, BitLocker) gefunden.");
     cat.finish();
     if (cat.fileCount() == 0) {
         // nichts gefunden: erklären, was auf dem Datenträger ist
         if (progress) progress("Analysiere den Datenträger ...", 0);
-        if (!found.empty())
+        if (!found.empty() && cat.locked.empty())
             cat.notes.push_back("Das Dateisystem ist vorhanden, aber leer – der Datenträger wurde vermutlich formatiert oder "
                                 "alles gelöscht. Die Tiefensuche findet die alten Dateien oft trotzdem.");
         for (auto& line : DiagnoseDisk(disk, nullptr)) cat.notes.push_back(line);

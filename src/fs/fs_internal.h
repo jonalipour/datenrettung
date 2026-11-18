@@ -16,7 +16,7 @@ inline std::uint64_t U64(const std::uint8_t* p) {
     return static_cast<std::uint64_t>(U32(p)) | (static_cast<std::uint64_t>(U32(p + 4)) << 32);
 }
 
-enum class FsType { Unknown, Fat, ExFat, Ntfs };
+enum class FsType { Unknown, Fat, ExFat, Ntfs, BitLocker };
 
 // Erkennt ein Dateisystem am Bootsektor (512 Byte). volBytes = Größe laut Bootsektor.
 FsType DetectFs(const std::uint8_t* sector, i64* volBytes);

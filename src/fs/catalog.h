@@ -86,6 +86,7 @@ enum NodeFlags : std::uint32_t {
     NodeSystem = 1u << 11,
     NodeMetaDamaged = 1u << 12, // Verwaltungsdaten der Datei waren teilweise unlesbar
     NodeDetached = 1u << 13,    // gehört zu Systemdaten, wird nicht angezeigt
+    NodeLocked = 1u << 14,      // Wurzel eines gesperrten (verschlüsselten) Laufwerks
 };
 
 struct Extent {
@@ -109,10 +110,19 @@ struct Node {
     bool isDir() const { return (flags & NodeDir) != 0; }
 };
 
+// Gesperrtes BitLocker-Laufwerk (Schlüssel fehlt noch)
+struct LockedVolume {
+    std::int32_t root = -1;  // Knoten im Katalog
+    i64 offset = 0, size = 0;
+    std::string guid, description, method;
+    bool recoveryKey = false, password = false, tpm = false;  // vorhandene Schutzarten
+};
+
 struct Catalog {
     std::vector<Node> nodes;
     std::vector<std::int32_t> roots;  // Partitionen
     std::vector<std::string> notes;   // Hinweise für das Protokoll
+    std::vector<LockedVolume> locked; // gesperrte BitLocker-Laufwerke
 
     std::int32_t add(Node n);         // hängt an Elternteil an
     std::string path(std::int32_t idx) const;  // "Partition 1\Ordner\Datei"
@@ -139,6 +149,10 @@ std::vector<std::string> DiagnoseDisk(Source& disk, const rescue::RangeMap* miss
 // Liest die Daten einer Datei. write(dateiOffset, daten, länge) -> false = Abbruch.
 // Rückgabe: Anzahl unlesbarer Bytes (mit Nullen gefüllt), -1 bei Abbruch.
 i64 ExtractNode(Source& disk, const Node& n, const std::function<bool(i64, const void*, std::size_t)>& write);
+
+// Bereiche auf dem Datenträger, die zum Lesen der Datei gebraucht werden – auf ganze 4-KB-Blöcke
+// gerundet (verschlüsselte Laufwerke brauchen immer den ganzen Sektor zum Entschlüsseln).
+void AppendReadRanges(const Node& n, std::vector<std::pair<i64, i64>>& out);
 
 // Wie viele Bytes der Datei liegen in [ranges]? (z.B. defekte oder noch fehlende Bereiche)
 i64 BytesInRanges(const Node& n, const rescue::RangeMap& ranges);

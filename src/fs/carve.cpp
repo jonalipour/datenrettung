@@ -11,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "bitlocker.h"
 #include "fs_internal.h"
 
 namespace fsr {
@@ -539,8 +540,11 @@ std::string Name(const Hit& h, i64 offset, Category cat) {
 
 // ================================================================ Tiefensuche
 
-bool CarveDisk(Source& disk, const rescue::RangeMap* missing, Catalog& cat,
+bool CarveDisk(Source& raw, const rescue::RangeMap* missing, Catalog& cat,
                const std::function<bool(i64 done, i64 total, std::size_t found)>& progress) {
+    // in entsperrten BitLocker-Laufwerken im entschlüsselten Inhalt suchen
+    DecryptView view(raw);
+    Source& disk = view.source();
     // Bereiche von Dateien, die das Dateisystem schon kennt, auslassen – sonst tauchen
     // Fotos doppelt auf, dazu ihre eingebetteten Vorschaubilder als eigene Funde.
     // Überschriebene gelöschte Dateien zählen nicht: dort liegen jetzt andere Daten.

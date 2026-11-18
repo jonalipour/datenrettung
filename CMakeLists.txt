@@ -8,7 +8,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Plattformunabhängiger Kern (Rettungs-Algorithmus)
 add_library(rescue_core STATIC src/rescue_core.cpp
-    src/fs/catalog.cpp src/fs/fat.cpp src/fs/exfat.cpp src/fs/ntfs.cpp src/fs/carve.cpp)
+    src/fs/catalog.cpp src/fs/fat.cpp src/fs/exfat.cpp src/fs/ntfs.cpp src/fs/carve.cpp
+    src/fs/crypto.cpp src/fs/bitlocker.cpp)
 target_include_directories(rescue_core PUBLIC src)
 
 if(WIN32)

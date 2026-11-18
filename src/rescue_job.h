@@ -32,6 +32,8 @@ struct LiveState {
     std::uint64_t prioSeq = 0;      // Nummer der letzten Anforderung (Oberfläche erhöht)
     std::uint64_t prioDoneSeq = 0;  // bis zu dieser Nummer sind alle Anforderungen erledigt
     bool exploreOnly = false;       // Explorer-Modus: nur bei Bedarf lesen
+    std::uint64_t rescanSeq = 0;      // Oberfläche erhöht: Dateisysteme neu einlesen (z.B. BitLocker entsperrt)
+    std::uint64_t rescanDoneSeq = 0;  // bis hierhin neu eingelesen
     std::uint64_t version = 0;     // wird bei jeder Aktualisierung erhöht
 };
 

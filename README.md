@@ -141,6 +141,34 @@ zusammensetzen – bei Foto- und Video-Karten liegen die Dateien aber meist am S
 für CD-Abbilder und meldet „beschädigt“, obwohl alles in Ordnung ist. Neue Abbilder heißen deshalb
 `.dd`. Zum Ansehen „Abbild öffnen …“ in diesem Programm verwenden.
 
+### Partitionstabelle gelöscht („clean“ in diskpart, versehentlich initialisiert)
+
+`clean` löscht nur die Partitionstabelle am Anfang und Ende der Platte – die Daten selbst sind
+noch da. Das Programm sucht dann selbst an den üblichen Stellen (und hinter jeder gefundenen
+Partition) nach Dateisystemen und zeigt sie ganz normal an. **Wichtig:** Windows bietet danach an,
+den Datenträger zu „initialisieren“ – das ablehnen und nichts auf die Platte schreiben, bis die
+Daten gesichert sind.
+
+### BitLocker-verschlüsselte Laufwerke
+
+BitLocker-Laufwerke werden erkannt (auch ohne Partitionstabelle, auch „BitLocker To Go“ auf
+USB-Sticks) und als **gesperrt** angezeigt. Gesichert wird immer roh, Sektor für Sektor – für das
+Abbild braucht man also **keinen** Schlüssel, es bleibt verschlüsselt.
+
+Zum Ansehen und Wiederherstellen fragt das Programm nach dem **Wiederherstellungsschlüssel**
+(48 Ziffern, steht im Microsoft-Konto unter <https://aka.ms/myrecoverykey>, auf einem Ausdruck
+oder in einer Datei „BitLocker-Wiederherstellungsschlüssel ….txt“) oder dem BitLocker-Kennwort.
+Entschlüsselt wird nur im Speicher, beim Anzeigen und Wiederherstellen; das Abbild bleibt
+unverändert verschlüsselt. Tippfehler im Wiederherstellungsschlüssel erkennt das Programm und nennt
+den falschen Block. Ist BitLocker „angehalten“, öffnet sich das Laufwerk ohne Schlüssel.
+
+Unterstützt: AES-XTS und AES-CBC (128/256 Bit, Windows 8 bis 11), AES-CBC mit Diffusor
+(Windows 7), 512- und 4096-Byte-Sektoren. Defekte Sektoren betreffen nur die Datei, in der sie
+liegen; von den drei Kopien der BitLocker-Verwaltungsdaten reicht eine. Ohne Schlüssel lässt sich
+BitLocker nicht öffnen – das kann keine Software.
+
+Kommandozeile: `--schluessel <Wiederherstellungsschlüssel>` zusätzlich angeben.
+
 ### Ganzes Laufwerk als Image (bei schweren Schäden)
 
 Ist das Dateisystem selbst beschädigt (Ordner leer/unlesbar, Laufwerk will formatiert
@@ -192,8 +220,9 @@ Für Skripte gibt es Kommandozeilen-Optionen:
 | `src/rescue_core.*` | Rettungs-Algorithmus und Bereichskarte (plattformunabhängig, getestet) |
 | `src/win_io.*` | Windows: Lesen mit Timeout, Wachhund, Ordner auflisten, Laufwerksliste |
 | `src/rescue_job.*` | Ablauf: Ordner durchgehen, Phasen, Verwaltungsdaten zuerst, Vorrang, Bericht |
-| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien), Tiefensuche und Diagnose (`carve.cpp`) |
+| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien), Tiefensuche und Diagnose (`carve.cpp`), BitLocker (`bitlocker.cpp`, `crypto.cpp`) |
 | `src/results_window.*` | Fenster „Gefundene Dateien“: Baum, Filter, Vorschau, Auswahl, Wiederherstellen |
 | `src/main_gui.cpp` | Hauptfenster |
 | `tests/test_core.cpp` | Tests mit simulierter defekter Platte |
-| `tests/test_fs.cpp`, `tests/data` | Tests der Dateisystem-Leser mit echten kleinen Datenträgern (`make_testdata.sh` erzeugt sie neu) |
+| `tests/test_fs.cpp`, `tests/data` | Tests der Dateisystem-Leser mit echten kleinen Datenträgern (`make_testdata.sh` erzeugt sie neu, `make_bitlocker.sh` das BitLocker-Testlaufwerk) |
+| `tests/e2e_wine.sh` | Ende-zu-Ende-Tests der Windows-Version unter Wine (Testabbilder: `make_e2e_images.sh`) |

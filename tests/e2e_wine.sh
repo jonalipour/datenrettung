@@ -1,8 +1,9 @@
 #!/bin/bash
 # Ende-zu-Ende-Tests der Windows-Version unter Wine (Linux).
 # Aufruf: tests/e2e_wine.sh <sector_rescue_gui.exe> <ordner-mit-testabbildern> <arbeitsordner>
-# Der Testabbild-Ordner braucht: sd.img (exFAT/MBR), hdd.img (NTFS/GPT), fat.img (FAT32)
+# Der Testabbild-Ordner braucht: sd.img (exFAT/MBR), hdd.img (NTFS/GPT), fat.img (FAT32), ntfs_mft_vorn.img
 # sowie ref_exfat/ ref_ntfs/ (Originaldateien) und deleted_exfat/ (gelöschte Originale).
+# Erzeugen mit: tests/make_e2e_images.sh <ordner>
 EXE=$1; IMG=$2; W=$3
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 WINEDEBUG=-all
 export WINEPREFIX=${WINEPREFIX:-$W/wineprefix}
@@ -114,6 +115,47 @@ echo "== 13. Datenträger ohne Dateisystem (Tiefensuche-Fall) im Explorer: Diagn
 head -c 33554432 /dev/zero > $W/leer.img
 FAULTS="" run --test-explorer "Z:$W/leer.img" 'T:\t13cache' 'T:\t13ziel'
 grep -q "Stichprobe" $W/t13cache/rettungs_protokoll.txt && ok "Diagnose im Protokoll" || bad "keine Diagnose"
+
+echo "== 14. BitLocker nach diskpart „clean“: finden, mit Wiederherstellungsschlüssel entsperren"
+DATA=$(cd "$(dirname "$0")" && pwd)/data
+python3 - $DATA/bitlocker_clean.blk $W/bl.img <<'PY'
+import sys, struct
+f = open(sys.argv[1], 'rb'); size = struct.unpack('<Q', f.read(8))[0]
+out = open(sys.argv[2], 'wb'); out.truncate(size)
+while True:
+    h = f.read(8)
+    if len(h) < 8: break
+    out.seek(struct.unpack('<Q', h)[0]); out.write(f.read(4096))
+PY
+RP=235818-357951-253979-013365-241120-245575-342914-591910
+checkbl() {  # $1 = Ordner der entsperrten Partition
+python3 - "$1" $DATA/bitlocker_expected.txt <<'PY'
+import sys, os
+ok = 0; lines = [l.rstrip('\n').split('\t') for l in open(sys.argv[2], encoding='utf-8') if l.strip()]
+for rel, size, h in lines:
+    p = os.path.join(sys.argv[1], *rel.split('\\'))
+    if not os.path.exists(p): print('  fehlt', rel); continue
+    b = open(p, 'rb').read(); x = 0xcbf29ce484222325
+    for c in b: x = ((x ^ c) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    if len(b) == int(size) and '%016x' % x == h: ok += 1
+    else: print('  falsch', rel)
+sys.exit(0 if ok == len(lines) else 1)
+PY
+}
+FAULTS="" run --alle-wiederherstellen "Z:$W/bl.img" 'T:\t14a'
+[ -f $W/t14a/ZWEITE/zweite.txt ] && [ ! -d $W/t14a/Daten ] && ok "ohne Schlüssel: Partition hinter BitLocker gefunden, BitLocker bleibt zu" || bad "ohne Schlüssel falsch"
+FAULTS="" run --alle-wiederherstellen "Z:$W/bl.img" 'T:\t14b' --geloeschte --schluessel "$RP"
+checkbl $W/t14b/Daten && ok "mit Schlüssel: alle Dateien bitgenau entschlüsselt" || bad "entschlüsselte Dateien falsch"
+grep -q "Diese Datei wird gelöscht" "$W/t14b/Gelöschte Dateien/Daten/gelöscht.txt" 2>/dev/null && ok "gelöschte Datei im BitLocker-Laufwerk" || bad "gelöschte Datei fehlt"
+META=$(python3 -c "
+import struct; d=open('$W/bl.img','rb'); d.seek(16*1048576); b=d.read(512); print(16*1048576+struct.unpack_from('<Q',b,176)[0])")
+FAULTS="bad:$META-$((META+4096))" run --test-explorer "Z:$W/bl.img" 'T:\t14cache' 'T:\t14ziel' --schluessel "$RP"
+checkbl $W/t14ziel/Daten && ok "Explorer: defekte BitLocker-Verwaltungskopie übersprungen, Dateien bitgenau" || bad "Explorer mit BitLocker falsch"
+used=$(du -k $W/t14cache/bl.img | cut -f1); [ $used -lt 20000 ] && ok "Explorer: nur Benötigtes gelesen (${used} KB)" || bad "zu viel gelesen (${used} KB)"
+
+echo "== 15. Explorer-Modus: NTFS mit Dateitabelle direkt am Anfang"
+FAULTS="" run --test-explorer "$Z/ntfs_mft_vorn.img" 'T:\t15cache' 'T:\t15ziel'
+n=$(find $W/t15ziel/DATEN -type f 2>/dev/null | wc -l); [ "$n" = 9 ] && ok "alle 9 Dateien gefunden und kopiert" || bad "$n statt 9 Dateien"
 
 echo
 echo "Ergebnis: $PASS bestanden, $FAIL fehlgeschlagen"

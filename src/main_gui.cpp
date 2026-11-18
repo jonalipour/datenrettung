@@ -3,6 +3,7 @@
 // Programm modern aussieht und trotzdem als einzelne .exe ohne Abhängigkeiten läuft.
 #include "rescue_job.h"
 #include "results_window.h"
+#include "fs/bitlocker.h"
 #include "fs/catalog.h"
 
 #include <commctrl.h>
@@ -1029,6 +1030,20 @@ int RunCli(int argc, wchar_t** argv) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    // --schluessel <Wiederherstellungsschlüssel oder Kennwort>: BitLocker-Laufwerke beim Einlesen entsperren
+    std::vector<wchar_t*> args;
+    for (int i = 0; argv && i < argc; ++i) {
+        if (std::wstring(argv[i]) == L"--schluessel" && i + 1 < argc) {
+            fsr::AddBitLockerSecret(WideToUtf8(argv[++i]));
+            continue;
+        }
+        args.push_back(argv[i]);
+    }
+    if (argv) {
+        argc = static_cast<int>(args.size());
+        args.push_back(nullptr);
+        argv = args.data();
+    }
     if (argv && argc >= 2 && std::wstring(argv[1]) == L"--cli") return RunCli(argc, argv);
     if (argv && argc >= 5 && std::wstring(argv[1]) == L"--test-explorer") {
         if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {

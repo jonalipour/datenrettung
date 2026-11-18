@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "fs/bitlocker.h"
 #include "fs/catalog.h"
 
 using namespace winio;
@@ -40,12 +41,14 @@ constexpr UINT WM_RESTORE_PROGRESS = WM_APP + 42;
 constexpr UINT WM_RESTORE_DONE = WM_APP + 43;
 constexpr UINT WM_DEEP_PROGRESS = WM_APP + 44;
 constexpr UINT WM_DEEP_DONE = WM_APP + 45;
+constexpr UINT WM_UNLOCK_PROGRESS = WM_APP + 46;
+constexpr UINT WM_UNLOCK_DONE = WM_APP + 47;
 
 enum : int {
     ID_TREE = 2001, ID_LIST, ID_SEARCH, ID_PREVIEW, ID_PREVIEW_TEXT,
     ID_CHIP_ALL = 2100,  // + Kategorie
     ID_TOGGLE_DELETED = 2120, ID_TOGGLE_INTACT, ID_TOGGLE_EXISTING,
-    ID_SEL_ALL = 2130, ID_SEL_NONE, ID_PRIORITY, ID_RESTORE, ID_CANCEL_RESTORE, ID_DEEPSCAN,
+    ID_SEL_ALL = 2130, ID_SEL_NONE, ID_PRIORITY, ID_RESTORE, ID_CANCEL_RESTORE, ID_DEEPSCAN, ID_UNLOCK,
     ID_TIMER_REFRESH = 1, ID_TIMER_PREVIEW, ID_TIMER_SEARCH,
 };
 
@@ -81,7 +84,7 @@ struct Ui {
     HWND hwnd = nullptr, tree = nullptr, list = nullptr, search = nullptr, preview = nullptr, previewText = nullptr;
     HWND chips[fsr::CatCount + 1] = {};
     HWND toggleDeleted = nullptr, toggleIntact = nullptr, toggleExisting = nullptr, deepScan = nullptr, selAll = nullptr, selNone = nullptr, priority = nullptr,
-         restore = nullptr, cancel = nullptr;
+         restore = nullptr, cancel = nullptr, unlock = nullptr;
     HFONT fNormal = nullptr, fBold = nullptr, fSmall = nullptr, fTitle = nullptr, fCaption = nullptr;
     HBRUSH brCard = nullptr;
     HIMAGELIST sysImages = nullptr;
@@ -110,6 +113,10 @@ struct Ui {
     std::atomic<bool> deepCancel{false};
     bool deepRunning = false;
     std::wstring deepStatus;
+    // BitLocker entsperren
+    std::thread unlockWorker;
+    bool unlockRunning = false, unlockOffered = false;
+    std::wstring unlockStatus, unlockError, unlockLastInput;
     RECT searchBox{};
 
     // Vorschau
@@ -175,7 +182,8 @@ int HeaderOf(std::int32_t i) {
             if (e.fileOffset == 0) first = &e;
         if (!first || first->diskOffset < 0) return h = -1;
         len = static_cast<std::size_t>(std::min<i64>(static_cast<i64>(len), first->length));
-        g->s.src->read(first->diskOffset, buf, len);
+        fsr::DecryptView dv(*g->s.src);  // in entsperrten BitLocker-Laufwerken entschlüsselt lesen
+        dv.source().read(first->diskOffset, buf, len);
     }
     h = static_cast<std::int8_t>(fsr::CheckHeader(n.name, buf, len));
     return h;
@@ -1182,10 +1190,7 @@ std::wstring PickFolder(HWND owner) {
 std::vector<std::pair<i64, i64>> RangesOf(const std::vector<std::int32_t>& nodes) {
     std::vector<std::pair<i64, i64>> r;
     for (std::int32_t i : nodes) {
-        const Node& n = N(i);
-        for (const auto& e : n.extents)
-            if (e.diskOffset >= 0 && e.fileOffset < n.size)
-                r.emplace_back(e.diskOffset, e.diskOffset + std::min(e.length, n.size - e.fileOffset));
+        fsr::AppendReadRanges(N(i), r);
     }
     std::sort(r.begin(), r.end());
     return r;
@@ -1367,7 +1372,243 @@ void ApplyDeepResult(std::shared_ptr<fsr::Catalog> cat) {
     MessageBoxW(g->hwnd, msg.c_str(), L"Tiefensuche", MB_ICONINFORMATION);
 }
 
+// ------------------------------------------------------------------ BitLocker
+
+struct KeyDialog {
+    std::wstring info, error, result;
+};
+
+INT_PTR CALLBACK KeyDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        auto* kd = reinterpret_cast<KeyDialog*>(lp);
+        SetDlgItemTextW(dlg, 100, kd->info.c_str());
+        SetDlgItemTextW(dlg, 102, kd->error.c_str());
+        SetDlgItemTextW(dlg, 101, kd->result.c_str());  // letzte Eingabe: nur den Tippfehler korrigieren
+        SendDlgItemMessageW(dlg, 101, EM_SETSEL, kd->result.size(), kd->result.size());  // Cursor ans Ende
+        SendDlgItemMessageW(dlg, 101, EM_LIMITTEXT, 256, 0);
+        SetFocus(GetDlgItem(dlg, 101));
+        return FALSE;
+    }
+    case WM_CTLCOLORSTATIC:
+        if (reinterpret_cast<HWND>(lp) == GetDlgItem(dlg, 102)) {
+            SetTextColor(reinterpret_cast<HDC>(wp), cRed);
+            SetBkMode(reinterpret_cast<HDC>(wp), TRANSPARENT);
+            return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_BTNFACE));
+        }
+        break;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            auto* kd = reinterpret_cast<KeyDialog*>(GetWindowLongPtrW(dlg, DWLP_USER));
+            wchar_t t[300] = {};
+            GetDlgItemTextW(dlg, 101, t, 300);
+            kd->result = t;
+            EndDialog(dlg, IDOK);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+// Eingabedialog für Wiederherstellungsschlüssel/Kennwort (Vorlage im Speicher, keine Ressourcen nötig)
+bool AskBitLockerKey(HWND owner, KeyDialog& kd) {
+    std::vector<WORD> v;
+    auto w = [&](WORD x) { v.push_back(x); };
+    auto dw = [&](DWORD x) {
+        w(LOWORD(x));
+        w(HIWORD(x));
+    };
+    auto str = [&](const wchar_t* t) {
+        while (*t) w(static_cast<WORD>(*t++));
+        w(0);
+    };
+    auto align = [&] {
+        if (v.size() % 2) w(0);
+    };
+    const short W0 = 330, H0 = 172;
+    dw(DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+    dw(0);
+    w(5);  // Anzahl Elemente
+    w(0), w(0), w(static_cast<WORD>(W0)), w(static_cast<WORD>(H0));
+    w(0), w(0);  // kein Menü, Standard-Klasse
+    str(L"BitLocker-Laufwerk entsperren");
+    w(9);
+    str(L"Segoe UI");
+    auto item = [&](DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const wchar_t* text) {
+        align();
+        dw(style | WS_CHILD | WS_VISIBLE);
+        dw(0);
+        w(static_cast<WORD>(x)), w(static_cast<WORD>(y)), w(static_cast<WORD>(cx)), w(static_cast<WORD>(cy));
+        w(id);
+        w(0xFFFF), w(cls);
+        str(text);
+        w(0);
+    };
+    item(SS_LEFT, 10, 8, W0 - 20, 92, 100, 0x0082, L"");
+    item(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 10, 104, W0 - 20, 14, 101, 0x0081, L"");
+    item(SS_LEFT, 10, 122, W0 - 20, 22, 102, 0x0082, L"");
+    item(BS_DEFPUSHBUTTON | WS_TABSTOP, W0 - 150, H0 - 24, 70, 16, IDOK, 0x0080, L"Entsperren");
+    item(BS_PUSHBUTTON | WS_TABSTOP, W0 - 76, H0 - 24, 66, 16, IDCANCEL, 0x0080, L"Abbrechen");
+    return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<LPCDLGTEMPLATEW>(v.data()), owner, KeyDlgProc,
+                                   reinterpret_cast<LPARAM>(&kd)) == IDOK;
+}
+
+struct UnlockResult {
+    bool ok = false;
+    std::wstring why;
+};
+
+void UpdateUnlockUi() {
+    bool show = g->s.cat && !g->s.cat->locked.empty() && !g->unlockRunning;
+    if ((IsWindowVisible(g->unlock) != FALSE) != show) {
+        ShowWindow(g->unlock, show ? SW_SHOW : SW_HIDE);
+        Relayout();
+    }
+}
+
+void StartUnlock(const std::wstring& secretW);
+
+void AskAndUnlock() {
+    if (!g->s.cat || g->s.cat->locked.empty() || g->unlockRunning) return;
+    KeyDialog kd;
+    kd.info = L"Auf dem Datenträger ist ein mit BitLocker verschlüsseltes Laufwerk:\n";
+    for (const auto& lv : g->s.cat->locked) {
+        const std::string& rn = g->s.cat->nodes[static_cast<std::size_t>(lv.root)].name;
+        kd.info += L"     " + W(rn.substr(0, rn.find(" ("))) + L" – " +
+                   FormatBytes(lv.size) + L", " + W(lv.method) + L"\n";
+        if (!lv.description.empty()) kd.info += L"     „" + W(lv.description) + L"“\n";
+        if (!lv.recoveryKey && !lv.password)
+            kd.info += L"     (nur TPM/Systemschutz – der Wiederherstellungsschlüssel ist trotzdem der Weg)\n";
+    }
+    kd.info +=
+        L"\nBitte den Wiederherstellungsschlüssel (48 Ziffern, z. B. 123456-123456-…) oder das BitLocker-Kennwort "
+        L"eingeben. Der Schlüssel steht im Microsoft-Konto unter aka.ms/myrecoverykey, auf einem Ausdruck oder in einer "
+        L"Datei „BitLocker-Wiederherstellungsschlüssel ….txt“.\n\n"
+        L"Das Abbild bleibt verschlüsselt – entschlüsselt wird nur beim Anzeigen und Wiederherstellen.";
+    kd.error = g->unlockError;
+    kd.result = g->unlockLastInput;
+    if (!AskBitLockerKey(g->hwnd, kd)) return;
+    std::wstring t = kd.result;
+    while (!t.empty() && iswspace(t.back())) t.pop_back();
+    while (!t.empty() && iswspace(t.front())) t.erase(t.begin());
+    g->unlockLastInput = t;
+    if (t.empty()) return;
+    StartUnlock(t);
+}
+
+void StartUnlock(const std::wstring& secretW) {
+    Session& s = g->s;
+    std::string secret = WideToUtf8(secretW);
+    auto live = s.live;
+    auto locked = s.cat->locked;
+    auto missing = std::make_shared<rescue::RangeMap>(s.missing);
+    std::wstring image = s.image;
+    i64 size = s.diskSize;
+    bool viaJob = live && !s.finished && !g->imageOnly;
+    HWND hwnd = g->hwnd;
+    g->unlockRunning = true;
+    g->unlockStatus = L"Prüfe den Schlüssel …";
+    UpdateUnlockUi();
+    Layout l0 = Compute(hwnd);
+    InvalidateRect(hwnd, &l0.header, FALSE);
+    if (g->unlockWorker.joinable()) g->unlockWorker.join();
+    g->unlockWorker = std::thread([hwnd, secret, live, locked, missing, image, size, viaJob] {
+        auto post = [&](UINT m, const std::wstring& t) {
+            auto* p = new std::wstring(t);
+            if (!IsWindow(hwnd) || !PostMessageW(hwnd, m, 0, reinterpret_cast<LPARAM>(p))) delete p;
+        };
+        auto* res = new UnlockResult();
+        fsr::FileSource src;
+        if (!src.open(image)) {
+            res->why = L"Das Abbild kann nicht geöffnet werden.";
+        } else {
+            src.setMissing(missing.get());
+            if (size > 0) src.setSize(size);
+            std::string why;
+            for (const auto& lv : locked) {
+                fsr::BitLockerInfo info;
+                if (!fsr::ReadBitLockerInfo(src, lv.offset, info, &why)) continue;
+                auto key = fsr::UnlockBitLocker(info, secret, &why);
+                if (key) {
+                    fsr::AddBitLockerKey(key);
+                    res->ok = true;
+                }
+            }
+            if (!res->ok) res->why = Utf8ToWide(why);
+        }
+        if (res->ok) {
+            fsr::AddBitLockerSecret(secret);  // auch für spätere Einlese-Vorgänge der Sicherung
+            post(WM_UNLOCK_PROGRESS, L"Schlüssel stimmt – lese das entsperrte Laufwerk ein …");
+            bool done = false;
+            if (viaJob) {
+                // die laufende Sicherung liest neu ein und holt fehlende Teile direkt vom Datenträger
+                std::uint64_t seq;
+                {
+                    std::lock_guard<std::mutex> lock(live->mu);
+                    seq = ++live->rescanSeq;
+                }
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> lock(live->mu);
+                        if (live->rescanDoneSeq >= seq) {
+                            done = true;
+                            break;
+                        }
+                        if (live->finished) break;
+                    }
+                    if (!IsWindow(hwnd)) {
+                        delete res;
+                        return;
+                    }
+                    Sleep(200);
+                }
+            }
+            if (!done && live) {
+                fsr::FileSource src2;
+                auto cat = std::make_shared<fsr::Catalog>();
+                rescue::RangeMap miss;
+                {
+                    std::lock_guard<std::mutex> lock(live->mu);
+                    miss = live->missing;
+                }
+                if (src2.open(image)) {
+                    src2.setMissing(&miss);
+                    if (size > 0) src2.setSize(size);
+                    ULONGLONG last = 0;
+                    fsr::ScanDisk(src2, *cat, [&](const std::string&, std::size_t found) {
+                        ULONGLONG now = GetTickCount64();
+                        if (now - last > 300) {
+                            last = now;
+                            post(WM_UNLOCK_PROGRESS, L"Lese das entsperrte Laufwerk ein … " + FmtNum(found) + L" Dateien");
+                        }
+                        return IsWindow(hwnd) != FALSE;
+                    });
+                    std::lock_guard<std::mutex> lock(live->mu);
+                    live->catalog = cat;
+                    ++live->version;
+                }
+            }
+        }
+        if (!IsWindow(hwnd) || !PostMessageW(hwnd, WM_UNLOCK_DONE, 0, reinterpret_cast<LPARAM>(res))) delete res;
+    });
+}
+
 void OfferDiagnosis() {
+    UpdateUnlockUi();
+    if (g->s.cat && !g->s.cat->locked.empty() && !g->scanning) {
+        // verschlüsseltes Laufwerk: zuerst nach dem Schlüssel fragen (einmal von selbst)
+        if (!g->unlockOffered && !g->unlockRunning) {
+            g->unlockOffered = true;
+            PostMessageW(g->hwnd, WM_COMMAND, ID_UNLOCK, 0);
+        }
+        return;
+    }
     if (g->diagShown || !g->s.cat || g->s.totalFiles > 0 || g->scanning) return;
     g->diagShown = true;
     std::wstring t = L"Auf dem Datenträger wurden keine Dateien im Dateisystem gefunden.\n\nDiagnose:\n";
@@ -1444,6 +1685,7 @@ void Relayout() {
     place(g->selNone, S(140));
     place(g->selAll, S(150));
     place(g->deepScan, S(170));
+    place(g->unlock, S(210));
     InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
@@ -1462,6 +1704,7 @@ void PaintMain(HWND hwnd) {
     std::wstring sub = g->headerSub;
     if (g->scanning) sub = g->scanStatus;
     if (g->deepRunning) sub = g->deepStatus;
+    if (g->unlockRunning) sub = g->unlockStatus;
     Txt(dc, sub, RECT{S(20), S(33), rc.right - S(20), S(52)}, g->fSmall, cHeaderSub, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Suchfeld
@@ -1769,6 +2012,8 @@ void Create(HWND hwnd) {
     SendMessageW(g->previewText, WM_SETFONT, reinterpret_cast<WPARAM>(g->fSmall), TRUE);
 
     g->deepScan = MakeBtn(hwnd, L"Tiefensuche …", ID_DEEPSCAN, BKind::Secondary);
+    g->unlock = MakeBtn(hwnd, L"BitLocker entsperren …", ID_UNLOCK, BKind::Accent);
+    ShowWindow(g->unlock, SW_HIDE);
     g->selAll = MakeBtn(hwnd, L"Alle in Ansicht", ID_SEL_ALL, BKind::Secondary);
     g->selNone = MakeBtn(hwnd, L"Auswahl aufheben", ID_SEL_NONE, BKind::Secondary);
     g->cancel = MakeBtn(hwnd, L"Abbrechen", ID_CANCEL_RESTORE, BKind::Danger);
@@ -1885,6 +2130,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MessageBoxW(hwnd, (FmtNum(pending.size()) + L" Dateien werden jetzt bevorzugt gesichert.\nDer Zustand wechselt "
                                                          L"auf „Intakt“, sobald sie kopiert sind.").c_str(),
                         L"Zuerst sichern", MB_ICONINFORMATION);
+        } else if (id == ID_UNLOCK) {
+            AskAndUnlock();
         } else if (id == ID_DEEPSCAN) {
             if (g->deepRunning) g->deepCancel = true;
             else StartDeepScan();
@@ -1932,6 +2179,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, &l.header, FALSE);
         return 0;
     }
+    case WM_UNLOCK_PROGRESS: {
+        auto* t = reinterpret_cast<std::wstring*>(lp);
+        g->unlockStatus = *t;
+        delete t;
+        Layout l = Compute(hwnd);
+        InvalidateRect(hwnd, &l.header, FALSE);
+        return 0;
+    }
+    case WM_UNLOCK_DONE: {
+        auto* r = reinterpret_cast<UnlockResult*>(lp);
+        if (g->unlockWorker.joinable()) g->unlockWorker.join();
+        g->unlockRunning = false;
+        g->unlockStatus.clear();
+        bool ok = r->ok;
+        g->unlockError = ok ? L"" : L"Hinweis: " + r->why;
+        if (ok) g->unlockLastInput.clear();
+        delete r;
+        if (PullLive()) {
+            UpdateHeader();
+            InvalidateRect(g->list, nullptr, FALSE);
+            UpdateSelectionUi();
+        }
+        UpdateUnlockUi();
+        Layout l = Compute(hwnd);
+        InvalidateRect(hwnd, &l.header, FALSE);
+        if (!ok) {
+            AskAndUnlock();  // nochmal fragen, mit Hinweis
+        } else if (g->s.cat && g->s.cat->locked.empty()) {
+            if (!g->s.cat->roots.empty()) SelectNodeInTree(g->s.cat->roots.front());
+            MessageBoxW(hwnd,
+                        (L"BitLocker entsperrt – " + FmtNum(g->s.totalFiles) +
+                         L" Dateien gefunden.\n\nDie Dateien werden beim Anzeigen und Wiederherstellen entschlüsselt; "
+                         L"das Abbild selbst bleibt verschlüsselt.")
+                            .c_str(),
+                        L"BitLocker", MB_ICONINFORMATION);
+        }
+        return 0;
+    }
     case WM_RESTORE_PROGRESS: {
         auto* t = reinterpret_cast<std::wstring*>(lp);
         g->restoreDone = static_cast<int>(wp);
@@ -1974,6 +2259,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g->deepCancel = true;
             g->deepWorker.join();
         }
+        if (g->unlockWorker.joinable()) g->unlockWorker.detach();  // beendet sich selbst, sobald das Fenster weg ist
         if (g->worker.joinable()) {
             g->cancelRestore = true;
             g->worker.join();
@@ -2181,10 +2467,7 @@ int ExplorerRestoreCli(const std::wstring& source, const std::wstring& cache, co
         }
         std::vector<std::pair<i64, i64>> ranges;
         for (std::int32_t i : rj.nodes) {
-            const Node& n = cat->nodes[static_cast<std::size_t>(i)];
-            for (const auto& e : n.extents)
-                if (e.diskOffset >= 0 && e.fileOffset < n.size)
-                    ranges.emplace_back(e.diskOffset, e.diskOffset + std::min(e.length, n.size - e.fileOffset));
+            fsr::AppendReadRanges(cat->nodes[static_cast<std::size_t>(i)], ranges);
         }
         {
             std::lock_guard<std::mutex> lock(live->mu);
