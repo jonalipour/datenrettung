@@ -529,6 +529,53 @@ const char* FsName(FsType t) {
     }
 }
 
+// Schlüssel für ein BitLocker-Volume: schon entsperrt (gleiche Kennung), angehalten (Klartext-
+// Schlüssel) oder mit einer bereits eingegebenen Eingabe. Die Größe wird dabei an das
+// entschlüsselte Dateisystem angepasst.
+std::shared_ptr<const BitLockerKey> KeyFor(Source& disk, const BitLockerInfo& info, i64 offset, bool* clearKey,
+                                           const ScanProgress& progress, std::size_t found) {
+    for (const auto& k : BitLockerKeys()) {
+        if (k->info.guid != info.guid) continue;
+        if (k->info.volOffset == offset) {
+            if (k->fitted) return k;
+            // Größe noch nicht geprüft (Anfang des Laufwerks war beim Entsperren noch nicht gelesen)
+            auto f = std::make_shared<BitLockerKey>(*k);
+            FitBitLockerKey(disk, *f);
+            AddBitLockerKey(f);
+            return f;
+        }
+        // dasselbe Laufwerk an anderer Stelle (anderes Abbild, verschobene Partition)
+        auto moved = std::make_shared<BitLockerKey>(*k);
+        moved->info.volOffset = offset;
+        moved->info.volumeSize = info.volumeSize;
+        FitBitLockerKey(disk, *moved);
+        AddBitLockerKey(moved);
+        return moved;
+    }
+    static std::mutex failMu;
+    static std::vector<std::string> failed;  // GUID + Eingabe, die nicht passte
+    std::vector<std::string> tries = {""};
+    for (auto& sec : BitLockerSecrets()) tries.push_back(sec);
+    for (const auto& sec : tries) {
+        std::string tag = info.guid + "\n" + sec;
+        {
+            std::lock_guard<std::mutex> lock(failMu);
+            if (std::find(failed.begin(), failed.end(), tag) != failed.end()) continue;
+        }
+        if (sec.empty() && !info.hasProtector(0x0000)) continue;
+        if (progress && !sec.empty()) progress("Prüfe BitLocker-Schlüssel ...", found);
+        auto k = UnlockAndFit(disk, info, sec, nullptr);
+        if (k) {
+            AddBitLockerKey(k);
+            if (clearKey && sec.empty()) *clearKey = true;
+            return k;
+        }
+        std::lock_guard<std::mutex> lock(failMu);
+        failed.push_back(tag);
+    }
+    return nullptr;
+}
+
 void ProbeVolume(Source& disk, i64 off, i64 tableLen, std::vector<Found>& out) {
     std::uint8_t s[512];
     disk.read(off, s, sizeof s);
@@ -541,7 +588,12 @@ void ProbeVolume(Source& disk, i64 off, i64 tableLen, std::vector<Found>& out) {
         // Größe: laut Partitionstabelle, sonst laut BitLocker (bei halb verschlüsselten Laufwerken kleiner)
         BitLockerInfo info;
         if (tableLen > 0) len = tableLen;
-        else if (ReadBitLockerInfo(disk, off, info, nullptr)) len = info.volumeSize;
+        else if (ReadBitLockerInfo(disk, off, info, nullptr)) {
+            // mit Schlüssel: echte Größe des entschlüsselten Dateisystems (BitLocker-Angabe kann
+            // veraltet sein und würde sonst die folgende Partition verdecken)
+            auto key = KeyFor(disk, info, off, nullptr, nullptr, 0);
+            len = key ? key->info.volumeSize : info.volumeSize;
+        }
         if (len <= 0) len = disk.size() - off;
     }
     if (len <= 0 || (tableLen > 0 && len > tableLen + 1024 * 1024)) len = tableLen > 0 ? tableLen : len;
@@ -634,45 +686,9 @@ bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, cons
         return true;
     }
     if (info.volumeSize <= 0) info.volumeSize = len;
-    std::shared_ptr<const BitLockerKey> key;
-    for (const auto& k : BitLockerKeys()) {
-        if (k->info.guid != info.guid) continue;
-        if (k->info.volOffset == offset) {
-            key = k;
-        } else {  // dasselbe Laufwerk an anderer Stelle (anderes Abbild, verschobene Partition)
-            auto moved = std::make_shared<BitLockerKey>(*k);
-            moved->info.volOffset = offset;
-            AddBitLockerKey(moved);
-            key = moved;
-        }
-        break;
-    }
-    if (!key) {
-        // angehaltenes BitLocker (Klartext-Schlüssel) oder bereits eingegebene Schlüssel
-        static std::mutex failMu;
-        static std::vector<std::string> failed;  // GUID + Eingabe, die nicht passte
-        std::vector<std::string> tries = {""};
-        for (auto& sec : BitLockerSecrets()) tries.push_back(sec);
-        for (const auto& sec : tries) {
-            std::string tag = info.guid + "\n" + sec;
-            {
-                std::lock_guard<std::mutex> lock(failMu);
-                if (std::find(failed.begin(), failed.end(), tag) != failed.end()) continue;
-            }
-            if (sec.empty() && !info.hasProtector(0x0000)) continue;
-            if (progress && !sec.empty()) progress("Prüfe BitLocker-Schlüssel ...", cat.fileCount());
-            auto k = UnlockBitLocker(info, sec, nullptr);
-            if (k) {
-                AddBitLockerKey(k);
-                key = k;
-                if (sec.empty())
-                    cat.notes.push_back("BitLocker ist auf diesem Laufwerk angehalten – entsperrt ohne Schlüssel.");
-                break;
-            }
-            std::lock_guard<std::mutex> lock(failMu);
-            failed.push_back(tag);
-        }
-    }
+    bool clearKey = false;
+    std::shared_ptr<const BitLockerKey> key = KeyFor(disk, info, offset, &clearKey, progress, cat.fileCount());
+    if (clearKey) cat.notes.push_back("BitLocker ist auf diesem Laufwerk angehalten – entsperrt ohne Schlüssel.");
     if (!key) {
         root.name = label + ", " + FormatSize(info.volumeSize) + ") – gesperrt";
         root.flags |= NodeLocked;
@@ -692,7 +708,9 @@ bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, cons
         std::string n = "BitLocker-verschlüsseltes Laufwerk gefunden (" + FormatSize(info.volumeSize) + ", " +
                         info.methodName();
         if (!info.description.empty()) n += ", „" + info.description + "“";
-        n += "). Zum Öffnen wird der Wiederherstellungsschlüssel (48 Ziffern) oder das Kennwort gebraucht.";
+        n += "). Zum Öffnen wird der Wiederherstellungsschlüssel (48 Ziffern) oder das Kennwort gebraucht. "
+             "Jedes BitLocker-Laufwerk hat einen eigenen Schlüssel. Nach dem Entsperren wird dahinter nach weiteren "
+             "Partitionen gesucht (die Größenangabe von BitLocker kann nach einem Verkleinern veraltet sein).";
         cat.notes.push_back(n);
         for (const auto& id : lv.recoveryKeyIds)
             cat.notes.push_back("BitLocker-Wiederherstellungsschlüssel-ID: " + id + " (Schlüssel mit dieser ID im "
@@ -709,7 +727,7 @@ bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, cons
     if (volLen <= 0) volLen = len;
     root.name = "Partition " + std::to_string(nr) + " (" +
                 (inner == FsType::Unknown || inner == FsType::BitLocker ? std::string("?") : std::string(FsName(inner))) +
-                ", " + FormatSize(info.volumeSize) + ", BitLocker entsperrt)";
+                ", " + FormatSize(key->info.volumeSize) + ", BitLocker entsperrt)";
     std::int32_t r = cat.add(root);
     switch (inner) {
     case FsType::Fat: return ScanFat(dec, offset, volLen, cat, r, progress);
@@ -798,7 +816,8 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
         if (!found.empty() && cat.locked.empty())
             cat.notes.push_back("Das Dateisystem ist vorhanden, aber leer – der Datenträger wurde vermutlich formatiert oder "
                                 "alles gelöscht. Die Tiefensuche findet die alten Dateien oft trotzdem.");
-        for (auto& line : DiagnoseDisk(disk, nullptr)) cat.notes.push_back(line);
+        if (cat.locked.empty())  // verschlüsselte Daten sehen für die Stichprobe nicht aussagekräftig aus
+            for (auto& line : DiagnoseDisk(disk, nullptr)) cat.notes.push_back(line);
     }
     if (progress) progress("Fertig eingelesen", cat.fileCount());
     return true;

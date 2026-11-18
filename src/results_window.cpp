@@ -1557,7 +1557,7 @@ void StartUnlock(const std::wstring& secretW) {
             for (const auto& lv : locked) {
                 fsr::BitLockerInfo info;
                 if (!fsr::ReadBitLockerInfo(src, lv.offset, info, &why)) continue;
-                auto key = fsr::UnlockBitLocker(info, secret, &why);
+                auto key = fsr::UnlockAndFit(src, info, secret, &why);
                 if (key) {
                     fsr::AddBitLockerKey(key);
                     res->ok = true;
@@ -2229,6 +2229,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, &l.header, FALSE);
         if (!ok) {
             AskAndUnlock();  // nochmal fragen, mit Hinweis
+        } else if (g->s.cat && !g->s.cat->locked.empty()) {
+            // hinter dem entsperrten Laufwerk weitere BitLocker-Laufwerke gefunden – jedes hat einen eigenen Schlüssel
+            MessageBoxW(hwnd,
+                        (L"Entsperrt – " + FmtNum(g->s.totalFiles) + L" Dateien bisher.\n\nEs gibt noch " +
+                         FmtNum(g->s.cat->locked.size()) +
+                         L" gesperrte(s) BitLocker-Laufwerk(e). Jedes hat einen eigenen Wiederherstellungsschlüssel – "
+                         L"bitte den mit der angezeigten Schlüssel-ID eingeben.")
+                            .c_str(),
+                        L"BitLocker", MB_ICONINFORMATION);
+            AskAndUnlock();
         } else if (g->s.cat && g->s.cat->locked.empty()) {
             if (!g->s.cat->roots.empty()) SelectNodeInTree(g->s.cat->roots.front());
             MessageBoxW(hwnd,

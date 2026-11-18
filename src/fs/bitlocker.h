@@ -55,11 +55,19 @@ bool IsBitLockerBootSector(const std::uint8_t* sector512);
 struct BitLockerKey {
     BitLockerInfo info;
     Aes k1, k2;  // Daten-Schlüssel; Tweak- (XTS) bzw. Diffusor-Schlüssel (Elephant)
+    bool fitted = false;  // Größe am entschlüsselten Dateisystem geprüft
 };
 
 // Entsperrt mit Wiederherstellungsschlüssel (48 Ziffern, Bindestriche/Leerzeichen egal)
 // oder Kennwort. secret leer = nur Klartext-Schlüssel (angehaltenes BitLocker) probieren.
 std::shared_ptr<BitLockerKey> UnlockBitLocker(const BitLockerInfo& info, const std::string& secretUtf8, std::string* why);
+
+// Setzt die Volume-Größe auf die des entschlüsselten Dateisystems, wenn die BitLocker-Angabe
+// größer ist (veraltet nach Verkleinern der Partition – sonst würde die Nachbar-Partition verdeckt).
+void FitBitLockerKey(Source& disk, BitLockerKey& key);
+// UnlockBitLocker + FitBitLockerKey
+std::shared_ptr<BitLockerKey> UnlockAndFit(Source& disk, const BitLockerInfo& info, const std::string& secret,
+                                           std::string* why);
 
 // Prüft, ob die Eingabe wie ein Wiederherstellungsschlüssel aussieht (48 Ziffern, Blöcke durch 11 teilbar).
 bool ParseRecoveryKey(const std::string& text, std::uint8_t out16[16]);
@@ -79,6 +87,7 @@ public:
     // keepZeroSectors: Sektoren aus lauter Nullen (ungelesen/nie beschrieben) nicht "entschlüsseln",
     // sondern als Nullen liefern. Nur für den Vergleich mit anderen Werkzeugen abschalten.
     explicit DecryptSource(Source& base, bool keepZeroSectors = true);
+    DecryptSource(Source& base, std::vector<std::shared_ptr<const BitLockerKey>> keys);
     i64 read(i64 off, void* buf, std::size_t len) override;
     i64 size() const override { return base_.size(); }
     bool active() const { return !keys_.empty(); }

@@ -290,6 +290,36 @@ static std::uint64_t Fnv(Source& src, const Node& n) {
     return h;
 }
 
+// Zusammengesetzte Platte: Stücke einer anderen Quelle an beliebige Stellen gelegt, Rest Nullen
+class PieceSource : public Source {
+public:
+    struct Piece {
+        i64 dst;
+        Source* src;
+        i64 srcOff, len;
+    };
+    PieceSource(i64 size, std::vector<Piece> p) : size_(size), pieces_(std::move(p)) {}
+    i64 read(i64 off, void* buf, std::size_t len) override {
+        auto* b = static_cast<std::uint8_t*>(buf);
+        std::memset(b, 0, len);
+        for (const Piece& p : pieces_) {
+            i64 a = std::max(off, p.dst), z = std::min(off + static_cast<i64>(len), p.dst + p.len);
+            if (z > a) p.src->read(p.srcOff + (a - p.dst), b + (a - off), static_cast<std::size_t>(z - a));
+        }
+        for (const auto& pt : patches_)
+            if (pt.first >= off && pt.first + 8 <= off + static_cast<i64>(len))
+                std::memcpy(b + (pt.first - off), &pt.second, 8);
+        return 0;
+    }
+    i64 size() const override { return size_; }
+    void patch64(i64 off, std::uint64_t v) { patches_.emplace_back(off, v); }
+
+private:
+    i64 size_;
+    std::vector<Piece> pieces_;
+    std::vector<std::pair<i64, std::uint64_t>> patches_;
+};
+
 // BitLocker: Krypto-Bausteine, Laufwerk nach "clean" finden, entsperren, Dateien lesen
 static void TestBitLocker(const std::string& dir) {
     std::printf("-- Krypto (FIPS-197, SHA-256, IEEE 1619)\n");
@@ -396,6 +426,22 @@ static void TestBitLocker(const std::string& dir) {
                 deleted = got.rfind("Diese Datei wird gelöscht\n", 0) == 0 && got.size() == 8100;
             }
         CHECK(deleted);
+        // Veraltete Größe in den BitLocker-Daten (Partition später verkleinert): die dahinter
+        // liegende Partition (hier bei 300 MB) darf nicht verdeckt werden.
+        {
+            const i64 mb = 1024 * 1024;
+            PieceSource disk(700 * mb, {{0, &src, 0, 117 * mb}, {300 * mb, &src, 117 * mb, 16 * mb}});
+            for (int i = 0; i < 3; ++i) disk.patch64(16 * mb + info.meta[i] + 16, 600ull * mb);
+            Catalog c2;
+            CHECK(ScanDisk(disk, c2, nullptr));  // Schlüssel ist schon eingegeben (oben)
+            bool second = false;
+            for (std::int32_t r : c2.roots)
+                if (c2.nodes[static_cast<std::size_t>(r)].name.find("FAT16") != std::string::npos) second = true;
+            CHECK(c2.roots.size() == 2 && second);
+            for (std::int32_t r : c2.roots)
+                if (c2.nodes[static_cast<std::size_t>(r)].name.find("BitLocker") != std::string::npos)
+                    CHECK(c2.nodes[static_cast<std::size_t>(r)].name.find("100,0 MB") != std::string::npos);
+        }
         // Rohdaten bleiben verschlüsselt: ohne Entschlüsselung kein NTFS-Bootsektor im Abbild
         std::uint8_t raw[512];
         src.read(16 * 1024 * 1024, raw, sizeof raw);

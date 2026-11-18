@@ -411,6 +411,32 @@ std::vector<std::string> BitLockerSecrets() {
 DecryptSource::DecryptSource(Source& base, bool keepZeroSectors)
     : base_(base), keys_(BitLockerKeys()), keepZero_(keepZeroSectors) {}
 
+DecryptSource::DecryptSource(Source& base, std::vector<std::shared_ptr<const BitLockerKey>> keys)
+    : base_(base), keys_(std::move(keys)), keepZero_(true) {}
+
+void FitBitLockerKey(Source& disk, BitLockerKey& key) {
+    // Die Größe in den BitLocker-Verwaltungsdaten kann veraltet sein (z.B. nach Verkleinern der
+    // Partition). Maßgeblich ist das entschlüsselte Dateisystem selbst.
+    auto tmp = std::make_shared<BitLockerKey>(key);
+    DecryptSource dec(disk, std::vector<std::shared_ptr<const BitLockerKey>>{tmp});
+    std::uint8_t s[512];
+    dec.read(key.info.volOffset, s, sizeof s);
+    i64 fsBytes = 0;
+    FsType t = DetectFs(s, &fsBytes);
+    if (t == FsType::Ntfs || t == FsType::ExFat || t == FsType::Fat) {
+        i64 real = (fsBytes + key.info.sectorSize - 1) / key.info.sectorSize * key.info.sectorSize;
+        if (real > 0 && (key.info.volumeSize <= 0 || real < key.info.volumeSize)) key.info.volumeSize = real;
+        key.fitted = true;
+    }
+}
+
+std::shared_ptr<BitLockerKey> UnlockAndFit(Source& disk, const BitLockerInfo& info, const std::string& secret,
+                                           std::string* why) {
+    auto key = UnlockBitLocker(info, secret, why);
+    if (key) FitBitLockerKey(disk, *key);
+    return key;
+}
+
 i64 DecryptSource::readVolume(const BitLockerKey& k, i64 rel, std::uint8_t* buf, std::size_t len) {
     const BitLockerInfo& in = k.info;
     const i64 ss = in.sectorSize;
@@ -455,14 +481,12 @@ i64 DecryptSource::read(i64 off, void* out, std::size_t len) {
     i64 bad = 0, pos = off;
     std::vector<std::uint8_t> tmp;
     while (pos < end) {
+        // bei Überlappung (Größenangabe zu groß) gilt das Volume, das am nächsten vor pos beginnt
         const BitLockerKey* hit = nullptr;
         i64 next = end;
         for (const auto& k : keys_) {
             i64 s = k->info.volOffset, e = s + k->info.volumeSize;
-            if (pos >= s && pos < e) {
-                hit = k.get();
-                break;
-            }
+            if (pos >= s && pos < e && (!hit || s > hit->info.volOffset)) hit = k.get();
             if (s > pos && s < next) next = s;
         }
         if (!hit) {
@@ -471,7 +495,7 @@ i64 DecryptSource::read(i64 off, void* out, std::size_t len) {
             continue;
         }
         const i64 vs = hit->info.volOffset, ss = hit->info.sectorSize;
-        const i64 segEnd = std::min(end, vs + hit->info.volumeSize);
+        const i64 segEnd = std::min({end, vs + hit->info.volumeSize, next});
         const i64 a = (pos - vs) / ss * ss, z = (segEnd - vs + ss - 1) / ss * ss;
         tmp.resize(static_cast<std::size_t>(z - a));
         bad += readVolume(*hit, a, tmp.data(), tmp.size());
