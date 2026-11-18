@@ -16,7 +16,8 @@
 namespace fsr {
 
 struct BitLockerProtector {
-    std::uint16_t type = 0;  // 0x0000 Klartext-Schlüssel (angehalten), 0x0100 TPM, 0x0800 Wiederherstellungsschlüssel, 0x2000 Kennwort ...
+    std::uint16_t type = 0;
+    std::string id;          // Schlüssel-ID wie in Windows/Microsoft-Konto, z.B. "3FD763F9-74C7-4E90-8FA2-1F6A2E2B4E0C"  // 0x0000 Klartext-Schlüssel (angehalten), 0x0100 TPM, 0x0800 Wiederherstellungsschlüssel, 0x2000 Kennwort ...
     std::uint8_t salt[16] = {};
     std::uint8_t nonce[12] = {}, tag[16] = {};
     std::vector<std::uint8_t> encKey;    // AES-CCM-verschlüsselter Volume Master Key
@@ -41,6 +42,7 @@ struct BitLockerInfo {
     std::vector<std::uint8_t> fvekEnc;
 
     bool hasProtector(std::uint16_t t) const;
+    std::vector<std::string> recoveryKeyIds() const;  // IDs der Wiederherstellungsschlüssel
     std::string methodName() const;  // "AES-XTS 128 Bit" ...
 };
 

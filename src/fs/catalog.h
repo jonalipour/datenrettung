@@ -115,6 +115,7 @@ struct LockedVolume {
     std::int32_t root = -1;  // Knoten im Katalog
     i64 offset = 0, size = 0;
     std::string guid, description, method;
+    std::vector<std::string> recoveryKeyIds;  // BitLocker-Wiederherstellungsschlüssel-ID(s)
     bool recoveryKey = false, password = false, tpm = false;  // vorhandene Schutzarten
 };
 

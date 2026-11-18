@@ -839,6 +839,14 @@ void LoadPreview() {
     if (n.created) info += L"Erstellt:  " + FmtTime(n.created) + L"\r\n";
     std::string p = g->s.cat->path(n.parent);
     info += L"Ordner:  " + W(p) + L"\r\n";
+    if (n.flags & fsr::NodeLocked)
+        for (const auto& lv : g->s.cat->locked)
+            if (lv.root == i) {
+                info += L"\r\nBitLocker – gesperrt (" + W(lv.method) + L")\r\n";
+                for (const auto& id : lv.recoveryKeyIds) info += L"Wiederherstellungsschlüssel-ID:\r\n" + W(id) + L"\r\n";
+                if (!lv.description.empty()) info += L"Beschreibung:  " + W(lv.description) + L"\r\n";
+                info += L"Laufwerkskennung:  " + W(lv.guid) + L"\r\n";
+            }
     g->previewInfo = info;
 
     if (!n.isDir()) {
@@ -934,6 +942,19 @@ void PaintPreview(HWND h) {
         std::wstring t = L"Keine Dateien gefunden. Diagnose:\r\n\r\n";
         for (const auto& n : g->s.cat->notes) t += L"• " + W(n) + L"\r\n";
         t += L"\r\nTipp: „Tiefensuche …“ (unten) sucht Fotos, Videos und Dokumente anhand ihres Inhalts.";
+        Txt(dc, t, RECT{x, S(40), x + w, rc.bottom - S(10)}, g->fSmall, cText, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    } else if (g->previewNode < 0 && g->s.cat && g->scope >= 0 && (N(g->scope).flags & fsr::NodeLocked)) {
+        // gesperrtes BitLocker-Laufwerk im Baum gewählt: Kennungen zeigen
+        std::wstring t = L"BitLocker – gesperrt\r\n\r\n";
+        for (const auto& lv : g->s.cat->locked) {
+            if (lv.root != g->scope) continue;
+            t += L"Verschlüsselung:  " + W(lv.method) + L"\r\n";
+            if (!lv.description.empty()) t += L"Beschreibung:  " + W(lv.description) + L"\r\n";
+            for (const auto& id : lv.recoveryKeyIds) t += L"\r\nWiederherstellungsschlüssel-ID:\r\n" + W(id) + L"\r\n";
+            t += L"\r\nLaufwerkskennung:\r\n" + W(lv.guid) + L"\r\n";
+        }
+        t += L"\r\nIm Microsoft-Konto (aka.ms/myrecoverykey) den Schlüssel mit derselben ID suchen und über "
+             L"„BitLocker entsperren …“ eingeben.";
         Txt(dc, t, RECT{x, S(40), x + w, rc.bottom - S(10)}, g->fSmall, cText, DT_LEFT | DT_TOP | DT_WORDBREAK);
     } else if (g->previewNode < 0 || !g->s.cat) {
         Txt(dc, L"Eine Datei anklicken, um sie hier zu sehen.", RECT{x, S(40), x + w, S(120)}, g->fSmall, cMuted,
@@ -1431,7 +1452,7 @@ bool AskBitLockerKey(HWND owner, KeyDialog& kd) {
     auto align = [&] {
         if (v.size() % 2) w(0);
     };
-    const short W0 = 330, H0 = 172;
+    const short W0 = 330, H0 = 184;
     dw(DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
     dw(0);
     w(5);  // Anzahl Elemente
@@ -1450,9 +1471,9 @@ bool AskBitLockerKey(HWND owner, KeyDialog& kd) {
         str(text);
         w(0);
     };
-    item(SS_LEFT, 10, 8, W0 - 20, 92, 100, 0x0082, L"");
-    item(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 10, 104, W0 - 20, 14, 101, 0x0081, L"");
-    item(SS_LEFT, 10, 122, W0 - 20, 22, 102, 0x0082, L"");
+    item(SS_LEFT, 10, 8, W0 - 20, 104, 100, 0x0082, L"");
+    item(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 10, 116, W0 - 20, 14, 101, 0x0081, L"");
+    item(SS_LEFT, 10, 134, W0 - 20, 22, 102, 0x0082, L"");
     item(BS_DEFPUSHBUTTON | WS_TABSTOP, W0 - 150, H0 - 24, 70, 16, IDOK, 0x0080, L"Entsperren");
     item(BS_PUSHBUTTON | WS_TABSTOP, W0 - 76, H0 - 24, 66, 16, IDCANCEL, 0x0080, L"Abbrechen");
     return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<LPCDLGTEMPLATEW>(v.data()), owner, KeyDlgProc,
@@ -1483,13 +1504,14 @@ void AskAndUnlock() {
         kd.info += L"     " + W(rn.substr(0, rn.find(" ("))) + L" – " +
                    FormatBytes(lv.size) + L", " + W(lv.method) + L"\n";
         if (!lv.description.empty()) kd.info += L"     „" + W(lv.description) + L"“\n";
+        for (const auto& id : lv.recoveryKeyIds) kd.info += L"     Wiederherstellungsschlüssel-ID: " + W(id) + L"\n";
         if (!lv.recoveryKey && !lv.password)
             kd.info += L"     (nur TPM/Systemschutz – der Wiederherstellungsschlüssel ist trotzdem der Weg)\n";
     }
     kd.info +=
         L"\nBitte den Wiederherstellungsschlüssel (48 Ziffern, z. B. 123456-123456-…) oder das BitLocker-Kennwort "
-        L"eingeben. Der Schlüssel steht im Microsoft-Konto unter aka.ms/myrecoverykey, auf einem Ausdruck oder in einer "
-        L"Datei „BitLocker-Wiederherstellungsschlüssel ….txt“.\n\n"
+        L"eingeben. Der Schlüssel steht im Microsoft-Konto unter aka.ms/myrecoverykey (dort den Eintrag mit "
+        L"derselben Schlüssel-ID wählen), auf einem Ausdruck oder in einer Datei „BitLocker-Wiederherstellungsschlüssel ….txt“.\n\n"
         L"Das Abbild bleibt verschlüsselt – entschlüsselt wird nur beim Anzeigen und Wiederherstellen.";
     kd.error = g->unlockError;
     kd.result = g->unlockLastInput;

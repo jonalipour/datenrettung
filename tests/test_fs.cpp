@@ -343,6 +343,10 @@ static void TestBitLocker(const std::string& dir) {
         if (!cat.locked.empty()) {
             CHECK(cat.locked[0].offset == 16 * 1024 * 1024);
             CHECK(cat.locked[0].recoveryKey && cat.locked[0].password);
+            // ID laut cryptsetup images.conf (RP_VMK_GUID), so wie Windows sie anzeigt
+            CHECK(cat.locked[0].recoveryKeyIds.size() == 1 &&
+                  cat.locked[0].recoveryKeyIds[0] == "64311DEA-4587-4029-924A-BA299647998E");
+            CHECK(cat.locked[0].guid == "8f595209-f5b9-49a0-85d4-cb8f80258c27");
             CHECK(cat.nodes[static_cast<std::size_t>(cat.locked[0].root)].flags & NodeLocked);
         }
         CHECK(cat.fileCount() == 1);  // nur zweite.txt auf der FAT-Partition

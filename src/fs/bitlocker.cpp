@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -100,6 +101,8 @@ bool ParseMetadata(const std::uint8_t* b, std::size_t avail, BitLockerInfo& info
         if (type == 0x0002 && value == 0x0008 && dl >= 28) {  // Volume Master Key
             BitLockerProtector pr;
             pr.type = U16(d + 26);
+            pr.id = GuidString(d);
+            for (char& c : pr.id) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             ParseVmkEntries(d + 28, dl - 28, pr);
             info.protectors.push_back(std::move(pr));
         } else if (type == 0x0003 && value == 0x0005 && dl >= 28 && info.fvekEnc.empty()) {  // Laufwerksschlüssel
@@ -132,6 +135,13 @@ bool BitLockerInfo::hasProtector(std::uint16_t t) const {
     for (const auto& p : protectors)
         if (p.type == t) return true;
     return false;
+}
+
+std::vector<std::string> BitLockerInfo::recoveryKeyIds() const {
+    std::vector<std::string> ids;
+    for (const auto& p : protectors)
+        if (p.type == 0x0800 && !p.id.empty()) ids.push_back(p.id);
+    return ids;
 }
 
 std::string BitLockerInfo::methodName() const {

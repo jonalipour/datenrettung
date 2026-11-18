@@ -684,6 +684,7 @@ bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, cons
         lv.guid = info.guid;
         lv.description = info.description;
         lv.method = info.methodName();
+        lv.recoveryKeyIds = info.recoveryKeyIds();
         lv.recoveryKey = info.hasProtector(0x0800);
         lv.password = info.hasProtector(0x2000);
         lv.tpm = info.hasProtector(0x0100) || info.hasProtector(0x0500) || info.hasProtector(0x0200);
@@ -693,6 +694,10 @@ bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, cons
         if (!info.description.empty()) n += ", „" + info.description + "“";
         n += "). Zum Öffnen wird der Wiederherstellungsschlüssel (48 Ziffern) oder das Kennwort gebraucht.";
         cat.notes.push_back(n);
+        for (const auto& id : lv.recoveryKeyIds)
+            cat.notes.push_back("BitLocker-Wiederherstellungsschlüssel-ID: " + id + " (Schlüssel mit dieser ID im "
+                                "Microsoft-Konto unter aka.ms/myrecoverykey suchen; die ersten 8 Zeichen genügen)");
+        cat.notes.push_back("BitLocker-Laufwerkskennung: " + info.guid);
         return true;
     }
     DecryptSource dec(disk);
