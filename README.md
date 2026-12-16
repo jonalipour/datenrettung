@@ -169,6 +169,25 @@ BitLocker nicht öffnen – das kann keine Software.
 
 Kommandozeile: `--schluessel <Wiederherstellungsschlüssel>` zusätzlich angeben.
 
+### Mac-Festplatten (APFS und HFS+)
+
+Festplatten aus einem Mac lassen sich ganz normal unter Windows sichern: Über **Laufwerk…** die
+ganze Platte wählen, dann **Komplett sichern**. Gesichert wird immer die gesamte Platte, Sektor
+für Sektor – also auch die Mac-Partition, egal welches Dateisystem darauf ist.
+
+Die Dateiliste zeigt auch die Mac-Dateien an:
+
+- **APFS** (macOS ab 10.13, alle Volumes eines Containers, z. B. „Macintosh HD – Data“)
+- **HFS+ / Mac OS Extended** (ältere Macs, viele externe Mac-Platten), auch mit der alten
+  Apple-Partitionstabelle
+- Umlaute in Mac-Dateinamen werden für Windows richtig zusammengesetzt.
+
+Grenzen: Mit **FileVault** verschlüsselte Volumes werden mitgesichert, ihre Dateien lassen sich aber
+nur auf einem Mac mit dem Kennwort öffnen. Von macOS **komprimiert** gespeicherte Dateien (fast nur
+Programm- und Systemdateien) werden angezeigt, aber beim Wiederherstellen übersprungen. Die
+eingebauten SSDs neuerer Macs (T2-Chip, Apple Silicon) sind fest verlötet und verschlüsselt – die
+lassen sich nicht an einem Windows-PC auslesen.
+
 ### Ganzes Laufwerk als Image (bei schweren Schäden)
 
 Ist das Dateisystem selbst beschädigt (Ordner leer/unlesbar, Laufwerk will formatiert
@@ -220,7 +239,7 @@ Für Skripte gibt es Kommandozeilen-Optionen:
 | `src/rescue_core.*` | Rettungs-Algorithmus und Bereichskarte (plattformunabhängig, getestet) |
 | `src/win_io.*` | Windows: Lesen mit Timeout, Wachhund, Ordner auflisten, Laufwerksliste |
 | `src/rescue_job.*` | Ablauf: Ordner durchgehen, Phasen, Verwaltungsdaten zuerst, Vorrang, Bericht |
-| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien), Tiefensuche und Diagnose (`carve.cpp`), BitLocker (`bitlocker.cpp`, `crypto.cpp`) |
+| `src/fs/*` | Dateisystem-Leser (Partitionen MBR/GPT, FAT12/16/32, exFAT, NTFS inkl. gelöschter und komprimierter Dateien), Tiefensuche und Diagnose (`carve.cpp`), BitLocker (`bitlocker.cpp`, `crypto.cpp`), Mac-Dateisysteme (`apfs.cpp`, `hfs.cpp`) |
 | `src/results_window.*` | Fenster „Gefundene Dateien“: Baum, Filter, Vorschau, Auswahl, Wiederherstellen |
 | `src/main_gui.cpp` | Hauptfenster |
 | `tests/test_core.cpp` | Tests mit simulierter defekter Platte |

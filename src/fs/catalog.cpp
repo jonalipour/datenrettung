@@ -517,7 +517,60 @@ namespace {
 struct Found {
     i64 offset, length;
     FsType type;
+    std::string desc;  // nur bei unbekanntem Dateisystem: Partitionsart laut Tabelle
 };
+
+// Erkennt das Dateisystem ab 'off' (liest 4 KB: APFS/HFS+ stehen nicht im ersten Sektor)
+FsType DetectFsAt(Source& disk, i64 off, i64* volBytes) {
+    std::uint8_t s[4096] = {};
+    disk.read(off, s, sizeof s);
+    FsType t = DetectFs(s, volBytes);
+    if (t != FsType::Unknown) return t;
+    if (U32(s + 32) == 0x4253584E) {  // "NXSB": APFS-Container
+        std::uint32_t bs = U32(s + 36);
+        if (volBytes) *volBytes = static_cast<i64>(U64(s + 40)) * bs;
+        if (bs >= 4096 && bs <= 65536) return FsType::Apfs;
+    }
+    const std::uint8_t* vh = s + 1024;
+    std::uint16_t sig = BE16(vh);
+    if (sig == 0x482B || sig == 0x4858) {  // "H+" / "HX"
+        std::uint32_t bs = BE32(vh + 40);
+        if (bs >= 512 && (bs & (bs - 1)) == 0) {
+            if (volBytes) *volBytes = static_cast<i64>(BE32(vh + 44)) * bs;
+            return FsType::HfsPlus;
+        }
+    }
+    if (sig == 0x4244 && BE16(vh + 0x7C) == 0x482B) {  // HFS-Hülle mit eingebettetem HFS+
+        if (volBytes) *volBytes = static_cast<i64>(BE16(vh + 0x12)) * BE32(vh + 0x14);
+        return FsType::HfsPlus;
+    }
+    return FsType::Unknown;
+}
+
+// Partitionsart laut GPT (für Partitionen, deren Dateisystem nicht lesbar ist)
+std::string GptTypeName(const std::uint8_t* g) {
+    char t[40];
+    std::snprintf(t, sizeof t, "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X", U32(g), U16(g + 4), U16(g + 6), g[8], g[9],
+                  g[10], g[11], g[12], g[13], g[14], g[15]);
+    std::string id = t;
+    struct K {
+        const char* id;
+        const char* name;
+    };
+    static const K known[] = {
+        {"7C3457EF-0000-11AA-AA11-00306543ECAC", "APFS (Mac)"},
+        {"48465300-0000-11AA-AA11-00306543ECAC", "HFS+ (Mac)"},
+        {"53746F72-6167-11AA-AA11-00306543ECAC", "Apple Core Storage (Mac, FileVault/Fusion Drive)"},
+        {"426F6F74-0000-11AA-AA11-00306543ECAC", "Apple-Startpartition"},
+        {"0FC63DAF-8483-4772-8E79-3D69D8477DE4", "Linux"},
+        {"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "Windows-Daten"},
+        {"DE94BBA4-06D1-4D40-A16A-BFD50179D6AC", "Windows-Wiederherstellung"},
+        {"C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EFI-System"},
+    };
+    for (const K& k : known)
+        if (id == k.id) return k.name;
+    return "Typ " + id;
+}
 
 const char* FsName(FsType t) {
     switch (t) {
@@ -525,6 +578,8 @@ const char* FsName(FsType t) {
     case FsType::ExFat: return "exFAT";
     case FsType::Ntfs: return "NTFS";
     case FsType::BitLocker: return "BitLocker";
+    case FsType::Apfs: return "APFS";
+    case FsType::HfsPlus: return "HFS+";
     default: return "?";
     }
 }
@@ -577,10 +632,8 @@ std::shared_ptr<const BitLockerKey> KeyFor(Source& disk, const BitLockerInfo& in
 }
 
 void ProbeVolume(Source& disk, i64 off, i64 tableLen, std::vector<Found>& out) {
-    std::uint8_t s[512];
-    disk.read(off, s, sizeof s);
     i64 len = 0;
-    FsType t = DetectFs(s, &len);
+    FsType t = DetectFsAt(disk, off, &len);
     if (t == FsType::Unknown) return;
     for (const auto& f : out)
         if (f.offset == off) return;
@@ -597,7 +650,7 @@ void ProbeVolume(Source& disk, i64 off, i64 tableLen, std::vector<Found>& out) {
         if (len <= 0) len = disk.size() - off;
     }
     if (len <= 0 || (tableLen > 0 && len > tableLen + 1024 * 1024)) len = tableLen > 0 ? tableLen : len;
-    out.push_back(Found{off, len, t});
+    out.push_back(Found{off, len, t, std::string()});
 }
 
 void ScanMbr(Source& disk, i64 sectorSize, std::vector<Found>& out, bool& isGpt) {
@@ -664,7 +717,41 @@ void ScanGpt(Source& disk, i64 sectorSize, std::vector<Found>& out) {
         if (std::memcmp(e, zero, 16) == 0) continue;
         i64 first = static_cast<i64>(U64(e + 32)), last = static_cast<i64>(U64(e + 40));
         if (last < first) continue;
+        std::size_t before = out.size();
         ProbeVolume(disk, first * sectorSize, (last - first + 1) * sectorSize, out);
+        static const std::uint8_t msr[16] = {0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D,
+                                             0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE};
+        i64 len = (last - first + 1) * sectorSize;
+        bool dup = false;
+        for (const auto& f : out)
+            if (f.offset == first * sectorSize) dup = true;
+        // Dateisystem unbekannt/unlesbar: trotzdem anzeigen (wird mitgesichert, Tiefensuche möglich)
+        if (out.size() == before && !dup && std::memcmp(e, msr, 16) != 0 && len >= 1024 * 1024)
+            out.push_back(Found{first * sectorSize, len, FsType::Unknown, GptTypeName(e)});
+    }
+}
+
+// Alte Apple-Partitionstabelle (Apple Partition Map, Macs bis ca. 2006)
+void ScanApm(Source& disk, std::vector<Found>& out) {
+    std::uint8_t b[512];
+    disk.read(0, b, sizeof b);
+    if (BE16(b) != 0x4552) return;  // "ER"
+    std::uint32_t bs = BE16(b + 2);
+    if (bs != 512 && bs != 1024 && bs != 2048 && bs != 4096) bs = 512;
+    std::uint32_t count = 1;
+    for (std::uint32_t i = 1; i <= count && i < 256; ++i) {
+        disk.read(static_cast<i64>(i) * bs, b, sizeof b);
+        if (BE16(b) != 0x504D) break;  // "PM"
+        count = BE32(b + 4);
+        i64 start = static_cast<i64>(BE32(b + 8)) * bs, len = static_cast<i64>(BE32(b + 12)) * bs;
+        std::string type(reinterpret_cast<const char*>(b + 48), 32);
+        type = type.substr(0, type.find('\0'));
+        if (type == "Apple_partition_map" || type == "Apple_Free" || type.rfind("Apple_Driver", 0) == 0 ||
+            type == "Apple_Patches" || len <= 0)
+            continue;
+        std::size_t before = out.size();
+        ProbeVolume(disk, start, len, out);
+        if (out.size() == before && len >= 1024 * 1024) out.push_back(Found{start, len, FsType::Unknown, type});
     }
 }
 
@@ -743,10 +830,8 @@ bool ScanBitLocker(Source& disk, i64 offset, i64 len, int nr, Catalog& cat, cons
 bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
     if (progress && !progress("Suche Partitionen ...", 0)) return false;
     std::vector<Found> found;
-    std::uint8_t s0[512];
-    disk.read(0, s0, sizeof s0);
     i64 len0 = 0;
-    if (DetectFs(s0, &len0) != FsType::Unknown) {
+    if (DetectFsAt(disk, 0, &len0) != FsType::Unknown) {
         ProbeVolume(disk, 0, disk.size(), found);  // Datenträger ohne Partitionstabelle
     } else {
         bool gpt = false;
@@ -755,6 +840,7 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
             ScanGpt(disk, 512, found);
             if (found.empty()) ScanGpt(disk, 4096, found);
         }
+        if (found.empty()) ScanApm(disk, found);
     }
     if (found.empty()) {
         // Partitionstabelle defekt: an üblichen Startpositionen nach Bootsektoren suchen
@@ -795,6 +881,13 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
         }
         Node root;
         root.name = "Partition " + std::to_string(nr) + " (" + FsName(f.type) + ", " + FormatSize(f.length) + ")";
+        if (f.type == FsType::Unknown) {
+            root.name = "Partition " + std::to_string(nr) + " (" + f.desc + ", " + FormatSize(f.length) +
+                        ") – Dateisystem nicht lesbar";
+            cat.notes.push_back("Partition " + std::to_string(nr) + " (" + f.desc + ", " + FormatSize(f.length) +
+                                "): Dateisystem wird nicht erkannt. Sie wird beim Sichern trotzdem vollständig mitkopiert; "
+                                "die Tiefensuche findet Fotos, Videos und Dokumente darin.");
+        }
         root.flags = NodeDir | NodeVolume;
         std::int32_t r = cat.add(root);
         bool ok = true;
@@ -804,19 +897,22 @@ bool ScanDisk(Source& disk, Catalog& cat, const ScanProgress& progress) {
         case FsType::Fat: ok = ScanFat(disk, f.offset, len, cat, r, progress); break;
         case FsType::ExFat: ok = ScanExFat(disk, f.offset, len, cat, r, progress); break;
         case FsType::Ntfs: ok = ScanNtfs(disk, f.offset, len, cat, r, progress); break;
+        case FsType::Apfs: ok = ScanApfs(disk, f.offset, len, cat, r, progress); break;
+        case FsType::HfsPlus: ok = ScanHfsPlus(disk, f.offset, len, cat, r, progress); break;
         default: break;
         }
         if (!ok) return false;
     }
-    if (found.empty()) cat.notes.push_back("Kein bekanntes Dateisystem (FAT, exFAT, NTFS, BitLocker) gefunden.");
+    if (found.empty()) cat.notes.push_back("Kein bekanntes Dateisystem (FAT, exFAT, NTFS, BitLocker, APFS, HFS+) gefunden.");
     cat.finish();
     if (cat.fileCount() == 0) {
         // nichts gefunden: erklären, was auf dem Datenträger ist
         if (progress) progress("Analysiere den Datenträger ...", 0);
-        if (!found.empty() && cat.locked.empty())
+        bool knownFs = std::any_of(found.begin(), found.end(), [](const Found& f) { return f.type != FsType::Unknown; });
+        if (knownFs && cat.locked.empty() && cat.unreadableVolumes == 0)
             cat.notes.push_back("Das Dateisystem ist vorhanden, aber leer – der Datenträger wurde vermutlich formatiert oder "
                                 "alles gelöscht. Die Tiefensuche findet die alten Dateien oft trotzdem.");
-        if (cat.locked.empty())  // verschlüsselte Daten sehen für die Stichprobe nicht aussagekräftig aus
+        if (cat.locked.empty() && cat.unreadableVolumes == 0)  // verschlüsselte Daten: Stichprobe nicht aussagekräftig
             for (auto& line : DiagnoseDisk(disk, nullptr)) cat.notes.push_back(line);
     }
     if (progress) progress("Fertig eingelesen", cat.fileCount());

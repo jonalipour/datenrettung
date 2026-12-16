@@ -20,12 +20,6 @@ namespace {
 
 constexpr i64 kSector = 512;
 
-std::uint32_t BE32(const std::uint8_t* p) {
-    return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
-           (static_cast<std::uint32_t>(p[2]) << 8) | p[3];
-}
-std::uint64_t BE64(const std::uint8_t* p) { return (static_cast<std::uint64_t>(BE32(p)) << 32) | BE32(p + 4); }
-std::uint16_t BE16(const std::uint8_t* p) { return static_cast<std::uint16_t>((p[0] << 8) | p[1]); }
 
 // Liest ab 'off' in kleinen Stücken (für die Längenbestimmung)
 class Cursor {

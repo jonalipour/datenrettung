@@ -16,7 +16,17 @@ inline std::uint64_t U64(const std::uint8_t* p) {
     return static_cast<std::uint64_t>(U32(p)) | (static_cast<std::uint64_t>(U32(p + 4)) << 32);
 }
 
-enum class FsType { Unknown, Fat, ExFat, Ntfs, BitLocker };
+enum class FsType { Unknown, Fat, ExFat, Ntfs, BitLocker, Apfs, HfsPlus };
+
+inline std::uint16_t BE16(const std::uint8_t* p) { return static_cast<std::uint16_t>((p[0] << 8) | p[1]); }
+inline std::uint32_t BE32(const std::uint8_t* p) {
+    return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) | p[3];
+}
+inline std::uint64_t BE64(const std::uint8_t* p) {
+    return (static_cast<std::uint64_t>(BE32(p)) << 32) | BE32(p + 4);
+}
+
 
 // Erkennt ein Dateisystem am Bootsektor (512 Byte). volBytes = Größe laut Bootsektor.
 FsType DetectFs(const std::uint8_t* sector, i64* volBytes);
@@ -29,6 +39,8 @@ void AddExtent(std::vector<Extent>& ex, i64 fileOff, i64 diskOff, i64 len);
 bool ScanFat(Source& disk, i64 volOffset, i64 volSize, Catalog& cat, std::int32_t root, const ScanProgress& progress);
 bool ScanExFat(Source& disk, i64 volOffset, i64 volSize, Catalog& cat, std::int32_t root, const ScanProgress& progress);
 bool ScanNtfs(Source& disk, i64 volOffset, i64 volSize, Catalog& cat, std::int32_t root, const ScanProgress& progress);
+bool ScanApfs(Source& disk, i64 volOffset, i64 volSize, Catalog& cat, std::int32_t root, const ScanProgress& progress);
+bool ScanHfsPlus(Source& disk, i64 volOffset, i64 volSize, Catalog& cat, std::int32_t root, const ScanProgress& progress);
 
 // Zählt gefundene Einträge und meldet Fortschritt höchstens alle ~200 Einträge.
 class ProgressTicker {

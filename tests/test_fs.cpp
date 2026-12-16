@@ -449,6 +449,70 @@ static void TestBitLocker(const std::string& dir) {
     }
 }
 
+// Mac-Platten: Testabbilder aus dfvfs (log2timeline, Apache-2.0), mit macOS erzeugt.
+// Erwartete Inhalte gegen The Sleuth Kit (icat) geprüft.
+static void TestMac(const std::string& dir) {
+    struct Want {
+        const char* name;
+        i64 size;
+        const char* fnv;
+    };
+    const Want want[] = {{"a_file", 53, "7dd7b41a1b7a8126"},
+                         {"passwords.txt", 116, "9eb83674bb4aa52b"},
+                         {"another_file", 22, "5bc0aa0b7152e572"}};
+    for (const char* img : {"mac_apfs.blk", "mac_hfsplus.blk", "mac_apm_hfsplus.blk"}) {
+        std::printf("-- Mac (%s)\n", img);
+        MemSource src;
+        if (!src.load(dir + "/" + img)) {
+            std::printf("FEHLER: %s fehlt\n", img);
+            ++g_fail;
+            continue;
+        }
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        int matched = 0, visible = 0;
+        for (std::size_t i = 0; i < cat.nodes.size(); ++i) {
+            const Node& n = cat.nodes[i];
+            if (n.isDir() || (n.flags & NodeDetached)) continue;
+            bool hidden = false;  // Unterordner von ausgeblendeten Systemordnern
+            for (std::int32_t p = n.parent; p >= 0; p = cat.nodes[static_cast<std::size_t>(p)].parent)
+                if (cat.nodes[static_cast<std::size_t>(p)].flags & NodeDetached) hidden = true;
+            if (hidden) continue;
+            ++visible;
+            for (const Want& w : want) {
+                if (n.name != w.name) continue;
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(Fnv(src, n)));
+                if (n.size == w.size && std::string(hx) == w.fnv) ++matched;
+                else std::printf("  falsch: %s\n", w.name);
+            }
+        }
+        CHECK(matched == 3);
+        // + a_resourcefork (leer, fehlt im APM-Abbild); Systemdateien (.fseventsd) ausgeblendet, Verknüpfung weggelassen
+        CHECK(visible == (std::string(img) == "mac_apm_hfsplus.blk" ? 3 : 4));
+        bool dirOk = false;
+        for (std::size_t i = 0; i < cat.nodes.size(); ++i)
+            if (cat.nodes[i].name == "a_file")
+                dirOk = cat.nodes[static_cast<std::size_t>(cat.nodes[i].parent)].name == "a_directory";
+        CHECK(dirOk);
+    }
+    std::printf("-- Mac: APFS mit FileVault (mac_apfs_filevault.blk)\n");
+    {
+        MemSource src;
+        CHECK(src.load(dir + "/mac_apfs_filevault.blk"));
+        Catalog cat;
+        CHECK(ScanDisk(src, cat, nullptr));
+        CHECK(cat.unreadableVolumes == 1);
+        bool fv = false;
+        for (const auto& n : cat.notes)
+            if (n.find("FileVault") != std::string::npos) fv = true;
+        CHECK(fv);
+        for (const auto& n : cat.notes) CHECK(n.find("formatiert") == std::string::npos);
+    }
+    // Dateinamen aus macOS (zerlegte Umlaute) werden zusammengesetzt
+    CHECK(ComposeMacName("Mu\xCC\x88ller a\xCC\x88o\xCC\x88") == "M\xC3\xBCller \xC3\xA4\xC3\xB6");
+}
+
 int main(int argc, char** argv) {
     std::string dir = argc > 1 ? argv[1] : "tests/data";
     TestImage(dir, "exfat_mbr.blk", "exFAT");
@@ -458,6 +522,7 @@ int main(int argc, char** argv) {
     TestCarve(dir);
     TestRegressions(dir);
     TestBitLocker(dir);
+    TestMac(dir);
 
     // Kategorien
     CHECK(CategoryFromName("Urlaub.JPG") == CatImage);

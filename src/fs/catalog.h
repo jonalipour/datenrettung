@@ -87,6 +87,7 @@ enum NodeFlags : std::uint32_t {
     NodeMetaDamaged = 1u << 12, // Verwaltungsdaten der Datei waren teilweise unlesbar
     NodeDetached = 1u << 13,    // gehört zu Systemdaten, wird nicht angezeigt
     NodeLocked = 1u << 14,      // Wurzel eines gesperrten (verschlüsselten) Laufwerks
+    NodeMacCompressed = 1u << 15,  // macOS-komprimiert (decmpfs) – Inhalt nicht lesbar
 };
 
 struct Extent {
@@ -124,6 +125,7 @@ struct Catalog {
     std::vector<std::int32_t> roots;  // Partitionen
     std::vector<std::string> notes;   // Hinweise für das Protokoll
     std::vector<LockedVolume> locked; // gesperrte BitLocker-Laufwerke
+    int unreadableVolumes = 0;        // z.B. FileVault-verschlüsselte Mac-Volumes
 
     std::int32_t add(Node n);         // hängt an Elternteil an
     std::string path(std::int32_t idx) const;  // "Partition 1\Ordner\Datei"
@@ -171,6 +173,8 @@ std::string SafeFileName(const std::string& utf8Name);
 std::size_t Lznt1Decompress(const std::uint8_t* in, std::size_t inLen, std::uint8_t* out, std::size_t outLen);
 
 std::string Utf16ToUtf8(const std::uint16_t* s, std::size_t len);
+// Mac-Dateinamen sind oft "zerlegt" (a + Trema statt ä). Für Windows zusammensetzen.
+std::string ComposeMacName(const std::string& utf8);
 std::int64_t DosTimeToFileTime(std::uint16_t date, std::uint16_t time, int extraMs = 0);
 std::string FormatSize(i64 bytes);
 

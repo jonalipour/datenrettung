@@ -61,7 +61,7 @@ const COLORREF cBg = Hex(0xF2F4F7), cHeader = Hex(0x14304D), cHeaderSub = Hex(0x
 
 // ------------------------------------------------------------------ Zustand
 
-enum class FState { Folder, Intact, Available, NotRead, Pending, Damaged, DelGood, DelPartial, DelOverwritten, Unreadable };
+enum class FState { Folder, Intact, Available, NotRead, Pending, Damaged, DelGood, DelPartial, DelOverwritten, Unreadable, MacCompressed };
 
 struct Session {
     std::shared_ptr<job::LiveState> live;
@@ -194,6 +194,7 @@ FState StateOf(std::int32_t i, i64* missingOut = nullptr) {
     const Node& n = N(i);
     if (n.isDir()) return FState::Folder;
     if (n.flags & fsr::NodeEncrypted) return FState::Unreadable;
+    if (n.flags & fsr::NodeMacCompressed) return FState::MacCompressed;
     i64 miss = fsr::BytesInRanges(n, g->s.missing);
     i64 bad = fsr::BytesInRanges(n, g->s.bad);
     if (missingOut) *missingOut = std::max(miss, bad);
@@ -231,6 +232,7 @@ std::wstring StateText(FState st, i64 missing) {
     case FState::DelPartial: return L"Gelöscht – teilweise lesbar";
     case FState::DelOverwritten: return L"Gelöscht – überschrieben";
     case FState::Unreadable: return L"Verschlüsselt (nicht lesbar)";
+    case FState::MacCompressed: return L"macOS-komprimiert (nicht lesbar)";
     default: return L"";
     }
 }
@@ -242,7 +244,8 @@ COLORREF StateColor(FState st) {
     case FState::Available: return cText;
     case FState::NotRead: return cCaption;
     case FState::Pending: return cCaption;
-    case FState::DelPartial: return cAmber;
+    case FState::DelPartial:
+    case FState::MacCompressed: return cAmber;
     case FState::Damaged:
     case FState::DelOverwritten: return cRed;
     default: return cMuted;
@@ -870,6 +873,10 @@ void LoadPreview() {
             g->previewNote = L"Gelöscht und (teilweise) von anderen Dateien überschrieben – Inhalt vermutlich unbrauchbar.";
             break;
         case FState::Unreadable: g->previewNote = L"Mit Windows-EFS verschlüsselt – ohne den Schlüssel nicht lesbar."; break;
+        case FState::MacCompressed:
+            g->previewNote = L"Von macOS komprimiert gespeichert (meist Programm- und Systemdateien). Diese Kompression "
+                             L"wird noch nicht unterstützt; die Datei wird beim Wiederherstellen übersprungen.";
+            break;
         default: break;
         }
         if (n.flags & fsr::NodeGuessed) g->previewNote += L" (Lage der Daten nur geschätzt.)";
@@ -877,9 +884,10 @@ void LoadPreview() {
 
     i64 missNow = n.isDir() ? 0 : fsr::BytesInRanges(n, g->s.missing);
     bool loaded = missNow == 0 || missNow == fsr::BytesInRanges(n, g->s.bad);  // Rest ist nachweislich unlesbar
-    bool readable = !n.isDir() && st != FState::Unreadable && g->s.src && (g->s.explore ? loaded : st != FState::Pending);
+    bool readable = !n.isDir() && st != FState::Unreadable && st != FState::MacCompressed && g->s.src && (g->s.explore ? loaded : st != FState::Pending);
     g->previewWaitSeq = 0;
-    if (g->s.explore && !loaded && !g->s.finished && !n.isDir() && st != FState::Unreadable && st != FState::DelOverwritten) {
+    if (g->s.explore && !loaded && !g->s.finished && !n.isDir() && st != FState::Unreadable &&
+        st != FState::MacCompressed && st != FState::DelOverwritten) {
         // Explorer: Datei für die Vorschau gezielt vom Datenträger holen
         std::string nm = n.name;
         for (auto& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1034,7 +1042,7 @@ struct RestoreJob {
 };
 
 struct RestoreResult {
-    int ok = 0, damaged = 0, failed = 0;
+    int ok = 0, damaged = 0, failed = 0, skipped = 0;
     std::wstring target, error;
 };
 
@@ -1111,6 +1119,11 @@ void DoRestore(RestoreJob& job, std::atomic<bool>& cancel, const std::function<v
         std::wstring path = job.target;
         if (deleted) path = JoinPath(path, L"Gelöschte Dateien");
         for (auto it = parts.rbegin(); it != parts.rend(); ++it) path = JoinPath(path, W(*it));
+        if (n.flags & fsr::NodeMacCompressed) {  // Inhalt nicht lesbar – keine leere Datei anlegen
+            ++res.skipped;
+            report += L"ÜBERSPRUNGEN " + path + L"  (macOS-komprimiert, nicht unterstützt)\r\n";
+            continue;
+        }
         EnsureDirs(ParentPath(path));
         path = UniquePath(path);
         HANDLE h = CreateFileW(ToLongPath(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2270,6 +2283,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         text += FmtNum(static_cast<std::size_t>(r->ok)) + L" Dateien intakt wiederhergestellt.\n";
         if (r->damaged) text += FmtNum(static_cast<std::size_t>(r->damaged)) + L" Dateien beschädigt (Liste im Wiederherstellungsbericht).\n";
         if (r->failed) text += FmtNum(static_cast<std::size_t>(r->failed)) + L" Dateien konnten nicht geschrieben werden.\n";
+        if (r->skipped)
+            text += FmtNum(static_cast<std::size_t>(r->skipped)) + L" macOS-komprimierte Dateien übersprungen (meist Programmdateien).\n";
         if (g->cancelRestore) text += L"\nVom Benutzer abgebrochen.\n";
         text += L"\nZielordner jetzt öffnen?";
         if (MessageBoxW(hwnd, text.c_str(), L"Wiederherstellung beendet", MB_YESNO | MB_ICONINFORMATION) == IDYES)
