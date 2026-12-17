@@ -1099,6 +1099,27 @@ void Runner::run() {
     if (isDevice) {
         Log(L"Hinweis: Die Abbild-Datei nicht per Doppelklick öffnen (Windows hält sie für eine CD und meldet "
             L"„beschädigt“). Zum Ansehen: „Abbild öffnen …“ in diesem Programm.");
+        if (!cfg_.exploreOnly) {
+            // Anleitung, wie man das Abbild auf einem Mac öffnet (z.B. bei Mac-Festplatten)
+            std::wstring img = dstFile.substr(dstFile.find_last_of(L"\\/") + 1);
+            std::string t =
+                "\xEF\xBB\xBF"
+                "Das Abbild \"" + WideToUtf8(img) + "\" enthaelt die ganze Festplatte Sektor fuer Sektor (Rohabbild).\r\n"
+                "Es laesst sich auf einem Mac wie eine angeschlossene Festplatte oeffnen - nur lesend, das Abbild bleibt unveraendert.\r\n\r\n"
+                "So geht es:\r\n"
+                "1. Die Festplatte mit dem Abbild an den Mac anschliessen (eine Windows-/NTFS-Platte kann macOS lesen, das genuegt).\r\n"
+                "2. Programm \"Terminal\" oeffnen (Programme > Dienstprogramme > Terminal).\r\n"
+                "3. Folgendes eintippen, danach EIN Leerzeichen:\r\n\r\n"
+                "   hdiutil attach -readonly -imagekey diskimage-class=CRawDiskImage\r\n\r\n"
+                "4. Die Abbild-Datei aus dem Finder in das Terminal-Fenster ziehen (der Pfad wird eingefuegt) und Enter druecken.\r\n"
+                "5. Die Partitionen erscheinen im Finder links unter \"Orte\". Ist das Mac-Laufwerk mit FileVault\r\n"
+                "   verschluesselt, fragt macOS nach dem Kennwort.\r\n\r\n"
+                "Zum Schluss im Finder auf das Auswerfen-Symbol klicken.\r\n\r\n"
+                "Alternative ohne Terminal: Die Datei in \"...dmg\" umbenennen und doppelklicken (klappt bei den meisten\r\n"
+                "macOS-Versionen). Vorher die Sicherung in diesem Programm beenden; fuer \"Abbild oeffnen\" hier\r\n"
+                "spaeter einfach wieder zurueck umbenennen.\r\n";
+            WriteTextFile(JoinPath(dstRoot_, L"Abbild auf dem Mac öffnen.txt"), t, FILE_ATTRIBUTE_NORMAL);
+        }
         if (cfg_.exploreOnly) {
             Log(L"Modus: Laufwerk durchsuchen (Explorer). Zwischenspeicher: " + dstFile);
             Log(L"Es werden nur die Verwaltungsdaten und die ausgewählten Dateien gelesen – nicht der ganze Datenträger.");

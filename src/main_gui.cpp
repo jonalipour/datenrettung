@@ -34,7 +34,7 @@ enum : int {
     ID_DRIVE_MENU_BASE = 1000,
 };
 
-const wchar_t* kTitle = L"Datenrettung – Sektor-Rettung v3";
+const wchar_t* kTitle = L"Datenrettung – Sektor-Rettung v3.4";
 
 // ------------------------------------------------------------------ Farben
 
@@ -523,7 +523,7 @@ void PaintMain(HWND hwnd) {
         DeleteObject(gb);
     }
     TextAt(dc, L"Datenrettung", 62, 11, 400, 26, hFontTitle, RGB(255, 255, 255));
-    TextAt(dc, L"Sektor-Rettung v3  ·  liest weiter, wo Windows hängen bleibt", 62, 37, 500, 18, hFontSmall, cHeaderSub);
+    TextAt(dc, L"Sektor-Rettung v3.4 (mit BitLocker + Mac)  ·  liest weiter, wo Windows hängen bleibt", 62, 37, 760, 18, hFontSmall, cHeaderSub);
     if (g_elevated) {
         FillRect2(dc, RECT{S(778), S(29), S(786), S(37)}, Hex(0x3DDC84));
         TextAt(dc, L"Administrator", 792, 24, 110, 18, hFontSmall, cHeaderSub);
